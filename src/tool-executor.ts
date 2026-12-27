@@ -1,4 +1,4 @@
-import { MODELS, AGENT_MODELS } from "./models";
+import { MODELS, AGENT_MODELS, aiResponseText } from "./models";
 import * as parse5 from "parse5";
 import { assertPublicHttpUrl } from "./security";
 
@@ -39,7 +39,7 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
       return { result: "browser_action is not implemented. Use browser_navigate, browser_extract, or browser_screenshot." };
     case "analyze_image": {
       const r = await env.AI.run(MODELS.vision.fast, { prompt: args.question, image: args.image_url });
-      return { result: (r as any).description || (r as any).response || JSON.stringify(r) };
+      return { result: (r as any).description || aiResponseText(r) || JSON.stringify(r) };
     }
     case "generate_image": {
       const mm: Record<string, string> = {
@@ -133,7 +133,7 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
         max_tokens: 2048,
         temperature: 0.4,
       });
-      return { result: (r as any).response || JSON.stringify(r) };
+      return { result: aiResponseText(r) || JSON.stringify(r) };
     }
     case "run_code": {
       const { runCodeTool } = await import("./code-exec");
