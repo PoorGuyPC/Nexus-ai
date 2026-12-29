@@ -2,6 +2,7 @@ import { jsonSchema, streamText } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 import { getToolsForAgent } from "./tools";
 import { executeTool } from "./tool-executor";
+import { aiResponseText } from "./models";
 
 export interface StreamConfig {
   model: string;
@@ -84,7 +85,7 @@ export async function streamChat(config: StreamConfig): Promise<void> {
         max_tokens: 4096,
         temperature: 0.7,
       });
-      const responseText = (result as any).response || "";
+      const responseText = aiResponseText(result);
       config.onToken?.(responseText);
       await config.onComplete?.(responseText, {
         input_tokens: (result as any).usage?.prompt_tokens || 0,

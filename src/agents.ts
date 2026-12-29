@@ -1,6 +1,6 @@
 import { Agent, type ConnectionContext, type WSMessage } from "agents";
 import { getToolsForAgent } from "./tools";
-import { AGENT_MODELS } from "./models";
+import { AGENT_MODELS, aiResponseText, aiToolCalls } from "./models";
 import { resolveChatModel } from "./model-router";
 import { executeTool } from "./tool-executor";
 import { streamChat } from "./streaming";
@@ -143,7 +143,7 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
       temperature: 0.4,
     });
     const latency = Date.now() - start;
-    const toolCalls = (result as any).tool_calls || (result as any).toolCalls;
+    const toolCalls = aiToolCalls(result);
     if (toolCalls?.length) {
       const toolResults: any[] = [];
       for (const tc of toolCalls) {
@@ -158,10 +158,10 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
         toolResults.push({ role: "tool", name: fnName, content: text, tool_call_id: tc.id });
         conn.send(JSON.stringify({ type: "tool_result", tool: fnName, result: text.slice(0, 500) }));
       }
-      currentMessages = [...currentMessages, { role: "assistant", content: (result as any).response || "", tool_calls: toolCalls }, ...toolResults];
+      currentMessages = [...currentMessages, { role: "assistant", content: aiResponseText(result), tool_calls: toolCalls }, ...toolResults];
       continue;
     }
-    const responseText = (result as any).response || "";
+    const responseText = aiResponseText(result);
     agent.state = { ...(agent.state || {}), history: [...history, { role: "user", content }, { role: "assistant", content: responseText }].slice(-48) };
     const usage = { input_tokens: (result as any).usage?.prompt_tokens || 0, output_tokens: (result as any).usage?.completion_tokens || 0 };
     await persistTurn(agent.env, conversationId, content, responseText, selectedModel, agent.agentType, usage, latency, allArtifacts);

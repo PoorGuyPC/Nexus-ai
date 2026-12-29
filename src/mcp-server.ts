@@ -7,7 +7,7 @@ export class NexusMCP extends McpAgent {
   server = new McpServer({ name: "nexus-ai", version: "3.0.1" });
   async init() {
     this.server.resource("models", "mcp://resource/models", async (uri) => ({
-      contents: [{ uri: uri.href, text: JSON.stringify({ chat: ["kimi-k2.7-code", "deepseek-v4-pro", "glm-5.3", "llama-3.3-70b", "qwen-3.8-27b"], vision: ["qwen-3.8-27b"], image: ["flux-2-dev", "flux-2-klein", "leonardo"] }) }],
+      contents: [{ uri: uri.href, text: JSON.stringify({ chat: ["deepseek-v4.1-flash", "glm-5.3", "gemma-4-26b", "llama-3.3-70b", "qwen-3.8-27b"], vision: ["qwen-3.8-27b"], image: ["flux-2-dev", "flux-2-klein", "leonardo"] }) }],
     }));
     this.server.resource("agents", "mcp://resource/agents", async (uri) => ({
       contents: [{ uri: uri.href, text: JSON.stringify([{ name: "nexus" }, { name: "builder" }, { name: "researcher" }, { name: "creative" }, { name: "analyst" }]) }],
