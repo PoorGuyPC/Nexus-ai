@@ -14,7 +14,7 @@ This is a **worker + static UI**, not a complete “AI operating system.” Seve
 | Rate limiting | Live on API + upgrade routes |
 | MCP (`/mcp`) | Live — search/navigate/translate/knowledge. **No unauthenticated `run_code`.** |
 | Sandbox / `run_code` | Live **only with a Bearer token** |
-| Connector install | Records a pending connection; **does not complete OAuth** |
+| Connector install | Records a pending connection per user; **does not complete OAuth** |
 | `browser_action` | Explicitly unimplemented |
 | `delegate_to_agent` | One-shot specialist model call |
 
@@ -30,8 +30,13 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 - Chat messages are capped at 8k characters.
 - R2 object keys are sanitized before fetch.
 - Browser/fetch tools reject localhost, link-local, and RFC1918 targets.
+- `/api/auth/register` and `/api/auth/login` are the only public credential routes; they share a tighter per-IP bucket (10 requests / 15 min) on top of the global API limit. Every other `/api/auth/*`, `/api/connectors*`, `/api/plugins*`, `/api/sandbox/*`, `/api/code/run`, `/api/tools/execute` and `/api/browser/*` route needs a Bearer token.
+- Installed connectors (`mcp_connections`, migration `0005`) and installed plugins (`plugins`, migration `0006`) are read and changed only `WHERE user_id = ?`. Built-in plugins are read-only. Legacy rows with `NULL` `user_id` are no longer visible to anyone.
+- `/api/sandbox/read|write` paths are confined to `/workspace` (no `..`, NUL or backslashes); each user gets their own sandbox.
 
-Missions are scoped to the authenticated `user_id` (migration `0005`). Known remaining gaps: MCP connection records are not persisted per user yet, and `browser_action` is unimplemented.
+Missions are scoped to the authenticated `user_id` (migration `0005`). Known remaining gap: `browser_action` is unimplemented.
+
+`npm test` runs route tests against the real Worker fetch handler with an in-memory D1 and KV (Node 22+).
 
 ## Deploy
 

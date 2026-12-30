@@ -72,8 +72,10 @@ CREATE TABLE IF NOT EXISTS mcp_connections (
   url TEXT NOT NULL,
   status TEXT DEFAULT 'disconnected',
   tools TEXT,
+  user_id TEXT,
   created_at TEXT DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS idx_mcp_connections_user ON mcp_connections(user_id);
 
 CREATE TABLE IF NOT EXISTS plugins (
   id TEXT PRIMARY KEY,
@@ -82,8 +84,10 @@ CREATE TABLE IF NOT EXISTS plugins (
   icon TEXT,
   tools TEXT,
   enabled INTEGER DEFAULT 1,
-  installed_at TEXT DEFAULT (datetime('now'))
+  installed_at TEXT DEFAULT (datetime('now')),
+  user_id TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_plugins_user ON plugins(user_id);
 
 CREATE TABLE IF NOT EXISTS usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

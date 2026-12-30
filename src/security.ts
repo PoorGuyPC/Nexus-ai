@@ -124,3 +124,32 @@ export function assertSafeObjectKey(raw: unknown): string {
   }
   return key;
 }
+
+export const SANDBOX_ROOT = "/workspace";
+
+/**
+ * Normalizes a sandbox file path and confines it to SANDBOX_ROOT.
+ * Relative paths resolve under /workspace; absolute paths must already be under it.
+ * Rejects "..", NUL, backslashes and over-long paths so a caller cannot reach
+ * /etc, /proc or the container runtime through /api/sandbox/read|write.
+ * @param raw Path supplied by the client
+ * @returns Absolute, normalized path under /workspace
+ * @throws Error with status 400 if the path is missing, malformed or escapes the root
+ */
+export function assertSafeSandboxPath(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) throw clientError("path required");
+  const input = raw.trim();
+  if (input.length > 1024 || input.includes("\0") || input.includes("\\")) throw clientError("Invalid sandbox path");
+  const absolute = input.startsWith("/");
+  const segments = input.split("/").filter((s) => s !== "" && s !== ".");
+  if (segments.some((s) => s === "..")) throw clientError("Invalid sandbox path");
+  const rootSegments = SANDBOX_ROOT.split("/").filter(Boolean);
+  if (absolute) {
+    const underRoot = rootSegments.every((s, i) => segments[i] === s);
+    if (!underRoot) throw clientError(`Sandbox paths must be under ${SANDBOX_ROOT}`);
+    if (segments.length === rootSegments.length) throw clientError("Sandbox path must name a file");
+    return "/" + segments.join("/");
+  }
+  if (!segments.length) throw clientError("Sandbox path must name a file");
+  return SANDBOX_ROOT + "/" + segments.join("/");
+}

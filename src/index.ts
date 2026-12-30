@@ -7,10 +7,10 @@ import { executeTool } from "./tool-executor";
 import { runCodeTool } from "./code-exec";
 import { streamChat, sseSend } from "./streaming";
 import { CONNECTORS, getConnectorsByCategory, getConnector } from "./connectors";
-import { getEnabledPlugins, installPlugin, togglePlugin, uninstallPlugin, BUILTIN_PLUGINS } from "./plugins";
+import { listPlugins, installPlugin, togglePlugin, uninstallPlugin, validatePluginInput, isBuiltinPluginId, BUILTIN_PLUGINS } from "./plugins";
 import { authenticateRequest, deleteSession, loginUser, registerUser, type Session } from "./auth";
 import { checkRateLimit, getRateLimitHeaders } from "./rate-limit";
-import { assertPublicHttpUrl, assertSafeObjectKey, parseJson } from "./security";
+import { assertPublicHttpUrl, assertSafeObjectKey, assertSafeSandboxPath, SANDBOX_ROOT, parseJson } from "./security";
 import { isAllowedChatModel } from "./models";
 import { Sandbox } from "@cloudflare/sandbox";
 import { createMission, getMission, listMissions, setMissionStatus, addMissionStep, setStepStatus, normalizeAgent, type MissionStatus } from "./missions";
@@ -19,13 +19,15 @@ export { NexusAgent, BuilderAgent, ResearcherAgent, CreativeAgent, AnalystAgent,
 export interface Env { AI: Ai; BROWSER: Fetcher; VECTORIZE: VectorizeIndex; DB: D1Database; BUCKET: R2Bucket; CACHE: KVNamespace; SESSIONS: KVNamespace; AI_SEARCH: any; NEXUS_AGENT: DurableObjectNamespace; BUILDER_AGENT: DurableObjectNamespace; RESEARCHER_AGENT: DurableObjectNamespace; CREATIVE_AGENT: DurableObjectNamespace; ANALYST_AGENT: DurableObjectNamespace; NEXUS_MCP: DurableObjectNamespace; VOICE_AGENT: DurableObjectNamespace; SANDBOX: DurableObjectNamespace<Sandbox>; RAG_WORKFLOW: Workflow; DOC_QUEUE: Queue<any>; ASSETS: Fetcher; }
 const AGENT_MAP = { nexus: "NEXUS_AGENT", sirius: "ANALYST_AGENT", ana: "BUILDER_AGENT", nova: "RESEARCHER_AGENT", creative: "CREATIVE_AGENT", builder: "BUILDER_AGENT", researcher: "RESEARCHER_AGENT", analyst: "ANALYST_AGENT" } as const;
 const AGENT_PROMPTS: Record<string, string> = { nexus: "You are Nexus, a frontier-grade AI.", sirius: "You are Sirius, Mission Control and the primary orchestrator.", ana: "You are Ana, the autonomous Builder Agent.", nova: "You are Nova, the autonomous Research Agent.", creative: "You are the Creative Agent.", builder: "You are Ana, the autonomous Builder Agent.", researcher: "You are Nova, the autonomous Research Agent.", analyst: "You are Sirius, Mission Control and the primary orchestrator." };
-const AUTH_PREFIXES = ["/api/sandbox", "/api/code/", "/api/tools/execute", "/api/documents", "/api/ingest", "/api/plugins", "/api/connectors/install", "/api/connectors/installed", "/api/stats", "/api/missions", "/api/conversations", "/api/artifacts", "/api/images/", "/api/search", "/api/ai-search", "/api/projects", "/api/browser/"];
-function needsAuth(path: string, method: string): boolean { if (AUTH_PREFIXES.some((p) => path === p || path.startsWith(p))) return true; if (path.startsWith("/api/connectors/") && method === "DELETE") return true; return false; }
+const AUTH_PREFIXES = ["/api/sandbox", "/api/code/", "/api/tools/execute", "/api/documents", "/api/ingest", "/api/plugins", "/api/connectors", "/api/auth/me", "/api/auth/logout", "/api/stats", "/api/missions", "/api/conversations", "/api/artifacts", "/api/images/", "/api/search", "/api/ai-search", "/api/projects", "/api/browser/"];
+// Public by design: /api/health, /api/models, /api/chat, and the credential endpoints /api/auth/register and /api/auth/login.
+function needsAuth(path: string, _method: string): boolean { return AUTH_PREFIXES.some((p) => path === p || path.startsWith(p)); }
+const AUTH_RATE_LIMITED = ["/api/auth/register", "/api/auth/login"];
 function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response { return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", ...extra } }); }
 function httpError(err: unknown): Response { const message = err instanceof Error ? err.message : "Request failed"; const status = typeof (err as { status?: number })?.status === "number" ? (err as { status: number }).status : 400; return json({ error: message }, status); }
 function requireSession(session: Session | null): Session { if (!session) throw Object.assign(new Error("Authentication required"), { status: 401 }); return session; }
 function withUserHeader(request: Request, userId: string): Request { const headers = new Headers(request.headers); headers.set("X-Nexus-User-Id", userId); return new Request(request, { headers }); }
-export default { async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> { const url = new URL(request.url); const path = url.pathname; if (!path.startsWith("/api/") && path !== "/mcp" && !path.startsWith("/voice")) { if (env.ASSETS) return env.ASSETS.fetch(request); return new Response("Static assets not configured. Add assets.directory in wrangler.jsonc.", { status: 503 }); } const clientIP = request.headers.get("CF-Connecting-IP") || "unknown"; const rl = await checkRateLimit(env, clientIP); const rlH = getRateLimitHeaders(rl); if (!rl.allowed) return json({ error: "Rate limit exceeded", remaining: 0 }, 429, { "Retry-After": String(Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000))), ...rlH }); if (path === "/mcp" || path === "/mcp/" || (path === "/voice" && request.headers.get("Upgrade") === "websocket") || (path.startsWith("/api/agent/") && request.headers.get("Upgrade") === "websocket")) { const gated = await authenticateRequest(request, env); if (!gated) return json({ error: "Authentication required" }, 401, rlH); } if (path === "/mcp" || path === "/mcp/") return env.NEXUS_MCP.get(env.NEXUS_MCP.idFromName("default")).fetch(request); if (path === "/voice" && request.headers.get("Upgrade") === "websocket") return env.VOICE_AGENT.get(env.VOICE_AGENT.idFromName("default")).fetch(request); if (path.startsWith("/api/agent/") && request.headers.get("Upgrade") === "websocket") { const agentType = path.split("/")[3]; const bindingName = AGENT_MAP[agentType as keyof typeof AGENT_MAP]; if (!bindingName) return new Response("Unknown agent", { status: 404 }); const agentId = url.searchParams.get("id") || "default"; return (env as any)[bindingName].get((env as any)[bindingName].idFromName(agentId)).fetch(withUserHeader(request, (await authenticateRequest(request, env))!.userId)); } if (needsAuth(path, request.method)) { const session = await authenticateRequest(request, env); if (!session) return json({ error: "Authentication required" }, 401, rlH); } const ok = (data: unknown, status = 200) => json(data, status, rlH); try { return await handleApi(request, env, path, url, ok, rlH); } catch (err) { const res = httpError(err); const headers = new Headers(res.headers); for (const [k, v] of Object.entries(rlH)) headers.set(k, v); return new Response(res.body, { status: res.status, headers }); } }, async queue(batch: MessageBatch<any>, env: Env): Promise<void> { for (const m of batch.messages) { try { await env.RAG_WORKFLOW.create({ params: m.body }); m.ack(); } catch (e) { console.error(e); m.retry(); } } } } satisfies ExportedHandler<Env>;
+export default { async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> { const url = new URL(request.url); const path = url.pathname; if (!path.startsWith("/api/") && path !== "/mcp" && !path.startsWith("/voice")) { if (env.ASSETS) return env.ASSETS.fetch(request); return new Response("Static assets not configured. Add assets.directory in wrangler.jsonc.", { status: 503 }); } const clientIP = request.headers.get("CF-Connecting-IP") || "unknown"; const rl = await checkRateLimit(env, clientIP); const rlH = getRateLimitHeaders(rl); if (!rl.allowed) return json({ error: "Rate limit exceeded", remaining: 0 }, 429, { "Retry-After": String(Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000))), ...rlH }); if (AUTH_RATE_LIMITED.includes(path)) { const arl = await checkRateLimit(env, clientIP, "auth"); if (!arl.allowed) return json({ error: "Too many authentication attempts", remaining: 0 }, 429, { "Retry-After": String(Math.max(1, Math.ceil((arl.resetAt - Date.now()) / 1000))), ...getRateLimitHeaders(arl) }); } if (path === "/mcp" || path === "/mcp/" || (path === "/voice" && request.headers.get("Upgrade") === "websocket") || (path.startsWith("/api/agent/") && request.headers.get("Upgrade") === "websocket")) { const gated = await authenticateRequest(request, env); if (!gated) return json({ error: "Authentication required" }, 401, rlH); } if (path === "/mcp" || path === "/mcp/") return env.NEXUS_MCP.get(env.NEXUS_MCP.idFromName("default")).fetch(request); if (path === "/voice" && request.headers.get("Upgrade") === "websocket") return env.VOICE_AGENT.get(env.VOICE_AGENT.idFromName("default")).fetch(request); if (path.startsWith("/api/agent/") && request.headers.get("Upgrade") === "websocket") { const agentType = path.split("/")[3]; const bindingName = AGENT_MAP[agentType as keyof typeof AGENT_MAP]; if (!bindingName) return new Response("Unknown agent", { status: 404 }); const agentId = url.searchParams.get("id") || "default"; return (env as any)[bindingName].get((env as any)[bindingName].idFromName(agentId)).fetch(withUserHeader(request, (await authenticateRequest(request, env))!.userId)); } if (needsAuth(path, request.method)) { const session = await authenticateRequest(request, env); if (!session) return json({ error: "Authentication required" }, 401, rlH); } const ok = (data: unknown, status = 200) => json(data, status, rlH); try { return await handleApi(request, env, path, url, ok, rlH); } catch (err) { const res = httpError(err); const headers = new Headers(res.headers); for (const [k, v] of Object.entries(rlH)) headers.set(k, v); return new Response(res.body, { status: res.status, headers }); } }, async queue(batch: MessageBatch<any>, env: Env): Promise<void> { for (const m of batch.messages) { try { await env.RAG_WORKFLOW.create({ params: m.body }); m.ack(); } catch (e) { console.error(e); m.retry(); } } } } satisfies ExportedHandler<Env>;
 
 async function handleApi(request: Request, env: Env, path: string, url: URL, ok: (data: unknown, status?: number) => Response, rlH: Record<string, string>): Promise<Response> {
   const session = await authenticateRequest(request, env);
@@ -54,5 +56,110 @@ async function handleApi(request: Request, env: Env, path: string, url: URL, ok:
   if (path === "/api/projects" && request.method === "GET") { const user = requireSession(session); const r = await env.DB.prepare("SELECT * FROM projects WHERE user_id = ? ORDER BY created_at DESC").bind(user.userId).all(); return ok(r.results); }
   if (path === "/api/projects" && request.method === "POST") { const user = requireSession(session); const { name, description, systemPrompt } = await parseJson<any>(request); if (!name) return ok({ error: "name required" }, 400); const id = crypto.randomUUID(); await env.DB.prepare("INSERT INTO projects (id, name, description, system_prompt, user_id) VALUES (?, ?, ?, ?, ?)").bind(id, name, description || "", systemPrompt || "", user.userId).run(); return ok({ id, name }); }
   if (path.startsWith("/api/projects/") && request.method === "GET") { const user = requireSession(session); const id = path.split("/")[3]; const p = await env.DB.prepare("SELECT * FROM projects WHERE id = ? AND user_id = ?").bind(id, user.userId).first(); if (!p) return ok({ error: "Not found" }, 404); return ok(p); }
+  // ---- Auth (register/login are public and rate limited per IP in fetch(); me/logout are behind AUTH_PREFIXES) ----
+  if (path === "/api/auth/register" && request.method === "POST") {
+    const { email, password } = await parseJson<any>(request);
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) return ok({ error: "email and password required" }, 400);
+    const s = await registerUser(env, email, password);
+    return json({ token: s.token, userId: s.userId, email: s.email, expiresAt: s.expiresAt }, 201, { ...rlH, "Cache-Control": "no-store" });
+  }
+  if (path === "/api/auth/login" && request.method === "POST") {
+    const { email, password } = await parseJson<any>(request);
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password || email.length > 254 || password.length > 200) return ok({ error: "Invalid credentials" }, 401);
+    const s = await loginUser(env, email, password);
+    if (!s) return ok({ error: "Invalid credentials" }, 401);
+    return json({ token: s.token, userId: s.userId, email: s.email, expiresAt: s.expiresAt }, 200, { ...rlH, "Cache-Control": "no-store" });
+  }
+  if (path === "/api/auth/me" && request.method === "GET") { const user = requireSession(session); return json({ userId: user.userId, email: user.email, expiresAt: user.expiresAt }, 200, { ...rlH, "Cache-Control": "no-store" }); }
+  if (path === "/api/auth/logout" && request.method === "POST") { const user = requireSession(session); await deleteSession(env, user.token); return ok({ ok: true }); }
+
+  // ---- Connectors: the catalog is static; installed connections (mcp_connections) are always filtered by user_id ----
+  if (path === "/api/connectors" && request.method === "GET") { requireSession(session); return ok(getConnectorsByCategory(url.searchParams.get("category") || undefined)); }
+  if (path === "/api/connectors/installed" && request.method === "GET") { const user = requireSession(session); const r = await env.DB.prepare("SELECT * FROM mcp_connections WHERE user_id = ? ORDER BY created_at DESC").bind(user.userId).all(); return ok(r.results); }
+  if (path === "/api/connectors/install" && request.method === "POST") {
+    const user = requireSession(session);
+    const { connectorId, name } = await parseJson<any>(request);
+    const c = typeof connectorId === "string" ? getConnector(connectorId) : undefined;
+    if (!c) return ok({ error: "Not found" }, 404);
+    const label = typeof name === "string" && name.trim() ? name.trim().slice(0, 100) : c.name;
+    const id = crypto.randomUUID();
+    await env.DB.prepare("INSERT INTO mcp_connections (id, name, url, status, tools, user_id) VALUES (?, ?, ?, 'pending_auth', '[]', ?)").bind(id, label, c.mcpUrl, user.userId).run();
+    return ok({ id, connector: c, status: "pending_auth", userId: user.userId }, 201);
+  }
+  if (path.startsWith("/api/connectors/") && request.method === "GET") {
+    const user = requireSession(session);
+    const id = decodeURIComponent(path.split("/")[3] || "");
+    const c = getConnector(id);
+    if (c) return ok(c);
+    const row = await env.DB.prepare("SELECT * FROM mcp_connections WHERE id = ? AND user_id = ?").bind(id, user.userId).first();
+    if (!row) return ok({ error: "Not found" }, 404);
+    return ok(row);
+  }
+  if (path.startsWith("/api/connectors/") && request.method === "DELETE") {
+    const user = requireSession(session);
+    const id = decodeURIComponent(path.split("/")[3] || "");
+    const r = await env.DB.prepare("DELETE FROM mcp_connections WHERE id = ? AND user_id = ?").bind(id, user.userId).run();
+    if (!(r.meta?.changes ?? 0)) return ok({ error: "Not found" }, 404);
+    return ok({ ok: true });
+  }
+
+  // ---- Plugins: built-in catalog is read-only; installed rows carry user_id (migration 0006) ----
+  if (path === "/api/plugins" && request.method === "GET") { const user = requireSession(session); return ok(await listPlugins(env.DB, user.userId)); }
+  if (path === "/api/plugins" && request.method === "POST") { const user = requireSession(session); const p = validatePluginInput(await parseJson<any>(request)); const id = await installPlugin(env.DB, user.userId, p); return ok({ id, ...p }, 201); }
+  if (path.startsWith("/api/plugins/") && request.method === "PATCH") {
+    const user = requireSession(session);
+    const id = decodeURIComponent(path.split("/")[3] || "");
+    if (isBuiltinPluginId(id)) return ok({ error: "Built-in plugins are read-only" }, 403);
+    const { enabled } = await parseJson<any>(request);
+    if (typeof enabled !== "boolean") return ok({ error: "enabled must be a boolean" }, 400);
+    if (!(await togglePlugin(env.DB, user.userId, id, enabled))) return ok({ error: "Not found" }, 404);
+    return ok({ ok: true });
+  }
+  if (path.startsWith("/api/plugins/") && request.method === "DELETE") {
+    const user = requireSession(session);
+    const id = decodeURIComponent(path.split("/")[3] || "");
+    if (isBuiltinPluginId(id)) return ok({ error: "Built-in plugins are read-only" }, 403);
+    if (!(await uninstallPlugin(env.DB, user.userId, id))) return ok({ error: "Not found" }, 404);
+    return ok({ ok: true });
+  }
+
+  // ---- Code, sandbox, tools, browser (all behind AUTH_PREFIXES; sandbox is keyed per user) ----
+  if (path === "/api/code/run" && request.method === "POST") { const user = requireSession(session); const { code, language } = await parseJson<any>(request); if (typeof code !== "string" || !code) return ok({ error: "code required" }, 400); if (code.length > 100_000) return ok({ error: "code too long" }, 400); if (language !== undefined && !["python", "javascript", "typescript"].includes(language)) return ok({ error: "unsupported language" }, 400); return ok(await runCodeTool({ code, language }, env, user.userId)); }
+  if (path === "/api/sandbox/exec" && request.method === "POST") {
+    const user = requireSession(session);
+    const { command, args } = await parseJson<any>(request);
+    if (typeof command !== "string" || !command.trim()) return ok({ error: "command required" }, 400);
+    if (args !== undefined && (!Array.isArray(args) || args.some((a: unknown) => typeof a !== "string"))) return ok({ error: "args must be an array of strings" }, 400);
+    const full = [command, ...((args as string[] | undefined) ?? []).map(shellQuote)].join(" ");
+    if (full.length > 8192) return ok({ error: "command too long" }, 400);
+    const { getSandbox } = await import("@cloudflare/sandbox");
+    const r = await getSandbox(env.SANDBOX, user.userId).exec(full, { cwd: SANDBOX_ROOT, timeout: 60_000 });
+    return ok({ stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode });
+  }
+  if (path === "/api/sandbox/write" && request.method === "POST") {
+    const user = requireSession(session);
+    const { path: fp, content } = await parseJson<any>(request);
+    const safePath = assertSafeSandboxPath(fp);
+    if (typeof content !== "string") return ok({ error: "content must be a string" }, 400);
+    if (content.length > 1_000_000) return ok({ error: "content too large" }, 413);
+    const { getSandbox } = await import("@cloudflare/sandbox");
+    await getSandbox(env.SANDBOX, user.userId).writeFile(safePath, content);
+    return ok({ ok: true, path: safePath });
+  }
+  if (path === "/api/sandbox/read" && request.method === "POST") {
+    const user = requireSession(session);
+    const { path: fp } = await parseJson<any>(request);
+    const safePath = assertSafeSandboxPath(fp);
+    const { getSandbox } = await import("@cloudflare/sandbox");
+    const f = await getSandbox(env.SANDBOX, user.userId).readFile(safePath);
+    return ok({ path: safePath, content: f.content, encoding: f.encoding ?? "utf-8" });
+  }
+  if (path === "/api/tools/execute" && request.method === "POST") { const user = requireSession(session); const { tool, args } = await parseJson<any>(request); if (typeof tool !== "string" || !tool) return ok({ error: "tool required" }, 400); return ok(await executeTool(tool, args ?? {}, env, { userId: user.userId })); }
+  if (path === "/api/browser/screenshot" && request.method === "POST") { requireSession(session); const { url: t } = await parseJson<any>(request); const safe = assertPublicHttpUrl(t); const r = await (env.BROWSER as any).quickAction("screenshot", { url: safe.toString() }); return new Response(r.body, { headers: { "Content-Type": "image/png", ...rlH } }); }
+  if (path === "/api/browser/markdown" && request.method === "POST") { requireSession(session); const { url: t } = await parseJson<any>(request); const safe = assertPublicHttpUrl(t); const r = await (env.BROWSER as any).quickAction("markdown", { url: safe.toString() }); return new Response(r.body, { headers: { "Content-Type": "text/markdown; charset=utf-8", ...rlH } }); }
+  if (path.startsWith("/api/projects/") && request.method === "DELETE") { const user = requireSession(session); const id = path.split("/")[3]; const r = await env.DB.prepare("DELETE FROM projects WHERE id = ? AND user_id = ?").bind(id, user.userId).run(); if (!(r.meta?.changes ?? 0)) return ok({ error: "Not found" }, 404); return ok({ ok: true }); }
   return new Response("Not found", { status: 404, headers: rlH });
 }
+
+/** POSIX single-quote one argument so /api/sandbox/exec args cannot inject extra shell syntax. */
+function shellQuote(arg: string): string { return "'" + arg.replace(/'/g, "'\\''") + "'"; }
