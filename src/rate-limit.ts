@@ -3,6 +3,8 @@ const DEFAULT_LIMIT: RateLimitConfig = { maxRequests: 100, windowSeconds: 3600 }
 const AGENT_LIMITS: Record<string, RateLimitConfig> = {
   nexus: { maxRequests: 100, windowSeconds: 3600 }, builder: { maxRequests: 50, windowSeconds: 3600 },
   researcher: { maxRequests: 50, windowSeconds: 3600 }, creative: { maxRequests: 50, windowSeconds: 3600 }, analyst: { maxRequests: 50, windowSeconds: 3600 },
+  // Credential endpoints (/api/auth/register, /api/auth/login): tighter per-IP bucket against brute force.
+  auth: { maxRequests: 10, windowSeconds: 900 },
 };
 
 export async function checkRateLimit(env: any, identifier: string, agentType?: string): Promise<{ allowed: boolean; remaining: number; resetAt: number }> {
