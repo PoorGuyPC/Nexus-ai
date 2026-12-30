@@ -15,6 +15,8 @@ export interface StreamConfig {
   agentType: string;
   env: any;
   userId?: string;
+  /** Durable Object storage for save_memory/get_memory; absent on the stateless /api/chat path. */
+  storage?: any;
   onToken?: (t: string) => void;
   onToolCall?: (t: string, a: any) => void;
   onToolResult?: (t: string, r: string) => void;
@@ -43,7 +45,7 @@ export async function streamChat(config: StreamConfig): Promise<void> {
             description: t.description,
             inputSchema: jsonSchema(t.parameters),
             execute: async (input: unknown) => {
-              const tr = await executeTool(t.name, input ?? {}, config.env, { userId: config.userId });
+              const tr = await executeTool(t.name, input ?? {}, config.env, { userId: config.userId, storage: config.storage });
               if (tr.artifact) config.onArtifact?.(tr.artifact);
               return tr.result;
             },
@@ -51,6 +53,9 @@ export async function streamChat(config: StreamConfig): Promise<void> {
         ]),
       ),
       stopWhen: stepCountIs(MAX_TOOL_STEPS),
+      // On the last allowed step, offer no tools, so the model has to answer with what it has
+      // rather than make a call whose result it would never see (which ended in an empty reply).
+      prepareStep: ({ stepNumber }) => (stepNumber >= MAX_TOOL_STEPS - 1 ? { activeTools: [] } : undefined),
       maxOutputTokens: 4096,
       temperature: 0.7,
       onError: ({ error }) => {
@@ -76,6 +81,14 @@ export async function streamChat(config: StreamConfig): Promise<void> {
           const toolName = String((part as any).toolName || "");
           const output = (part as any).output ?? (part as any).result ?? "";
           config.onToolResult?.(toolName, (typeof output === "string" ? output : JSON.stringify(output)).slice(0, 500));
+          break;
+        }
+        case "tool-error": {
+          // A throwing execute() comes back as tool-error; the SDK hands the error to the model,
+          // and the client still gets a tool_result so its tool call doesn't hang.
+          const toolName = String((part as any).toolName || "");
+          const e = (part as any).error;
+          config.onToolResult?.(toolName, `Error: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500));
           break;
         }
         case "error":

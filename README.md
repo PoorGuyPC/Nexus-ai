@@ -20,7 +20,7 @@ This is a **worker + static UI**, not a complete “AI operating system.” Seve
 
 ## AI SDK
 
-The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `stopWhen: stepCountIs(4)`). Streaming chat runs up to four model steps, so a tool's result goes back to the model before it answers.
+The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `stopWhen: stepCountIs(4)`). Streaming chat runs up to four model steps, so a tool's result goes back to the model before it answers; the last step is offered no tools, so it always ends in a text answer.
 
 ## Security notes
 
@@ -34,7 +34,13 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 - Installed connectors (`mcp_connections`, migration `0005`) and installed plugins (`plugins`, migration `0006`) are read and changed only `WHERE user_id = ?`. Built-in plugins are read-only. Legacy rows with `NULL` `user_id` are no longer visible to anyone.
 - `/api/sandbox/read|write` paths are confined to `/workspace` (no `..`, NUL or backslashes); each user gets their own sandbox.
 
-Missions are scoped to the authenticated `user_id` (migration `0005`). Known remaining gap: `browser_action` is unimplemented.
+Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, anonymous `/api/chat` callers get no knowledge-base, AI Search or document-ingest tools, and memory tools work only in agent (websocket) sessions.
+
+Known remaining gaps:
+- `/api/search` and `/api/ai-search` still query one index shared by every signed-in user (vectors carry no owner).
+- `/api/artifacts` is not scoped per user (the `artifacts` table has no `user_id`), and `/api/stats` is global.
+- `/mcp` runs as one shared instance with no per-user context, so its `search_knowledge` returns nothing. Connector install records (`mcp_connections`) are stored per user, but nothing connects to them yet.
+- `browser_action` is unimplemented.
 
 `npm test` runs route tests against the real Worker fetch handler with an in-memory D1 and KV (Node 22+).
 
