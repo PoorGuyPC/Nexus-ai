@@ -60,7 +60,8 @@ async function handleApi(request: Request, env: Env, path: string, url: URL, ok:
   if (path === "/api/auth/register" && request.method === "POST") {
     const { email, password } = await parseJson<any>(request);
     if (typeof email !== "string" || typeof password !== "string" || !email || !password) return ok({ error: "email and password required" }, 400);
-    const s = await registerUser(env, email, password);
+    // Two registrations racing past registerUser's lookup hit users.email UNIQUE; answer 409, not the raw SQL error.
+    const s = await registerUser(env, email, password).catch((e: unknown) => { throw /UNIQUE/i.test(String((e as Error)?.message)) ? Object.assign(new Error("Email already registered"), { status: 409 }) : e; });
     return json({ token: s.token, userId: s.userId, email: s.email, expiresAt: s.expiresAt }, 201, { ...rlH, "Cache-Control": "no-store" });
   }
   if (path === "/api/auth/login" && request.method === "POST") {

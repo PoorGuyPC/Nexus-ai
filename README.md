@@ -54,7 +54,7 @@ Known remaining gaps:
    - Queue: `nemotron-nexus-docs`
 2. Put real IDs in `wrangler.jsonc` (replace every `REPLACE_WITH_...`). Deploy **will fail** while placeholders remain.
 3. GitHub Actions secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
-4. `npm run db:init` then push `main`.
+4. `npm run db:init` then push `main`. It applies every pending file in `migrations/` in order (`0004_missions` creates the mission tables that `0005` alters; `0006` adds `plugins.user_id`, which the plugin routes need). `npm test` checks that the migrations and `schema.sql` describe the same tables.
 
 ```bash
 npm install

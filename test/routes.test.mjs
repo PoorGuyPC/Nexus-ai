@@ -1,7 +1,7 @@
 // Route tests for the restored /api/auth, /api/connectors, /api/plugins and /api/sandbox routes.
 // Bundles src/index.ts with esbuild (already installed as a wrangler dependency), stubs the
 // Workers-only packages (Durable Object base classes, Sandbox, MCP, voice), and drives the real
-// Worker fetch handler with an in-memory D1 (node:sqlite + schema.sql + migrations) and KV.
+// Worker fetch handler with an in-memory D1 (node:sqlite, built from migrations/) and KV.
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, writeFileSync, readdirSync } from "node:fs";
@@ -37,6 +37,8 @@ export function getSandbox(_ns, id) {
     exec: async (command, options) => { sandboxCalls.push({ op: "exec", id, command, options }); return { stdout: "ok", stderr: "", exitCode: 0 }; },
     writeFile: async (path, content) => { sandboxCalls.push({ op: "write", id, path, content }); return { success: true }; },
     readFile: async (path) => { sandboxCalls.push({ op: "read", id, path }); return { success: true, path, content: "hello", encoding: "utf-8" }; },
+    createCodeContext: async (opts) => ({ id: "ctx", ...opts }),
+    runCode: async (code, opts) => { sandboxCalls.push({ op: "runCode", id, code, language: opts?.context?.language }); return { logs: { stdout: ["ran"], stderr: [] }, results: [] }; },
   };
 }
 `;
@@ -73,9 +75,16 @@ before(async () => {
   worker = (await import(pathToFileURL(file).href)).default;
 });
 
-function makeD1() {
+// The production database is built by `wrangler d1 migrations apply`, so tests run on the
+// migrations applied in order (the last test checks that schema.sql describes the same tables).
+function migratedDb() {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync("schema.sql", "utf8"));
+  for (const f of readdirSync("migrations").filter((x) => x.endsWith(".sql")).sort()) db.exec(readFileSync(join("migrations", f), "utf8"));
+  return db;
+}
+
+function makeD1() {
+  const db = migratedDb();
   const stmt = (sql, params = []) => ({
     bind: (...p) => stmt(sql, p),
     first: async () => db.prepare(sql).get(...params) ?? null,
@@ -94,7 +103,12 @@ function makeKV() {
   };
 }
 
-function makeEnv() { return { DB: makeD1(), SESSIONS: makeKV(), CACHE: makeKV(), SANDBOX: {} }; }
+function makeBrowser() {
+  const calls = [];
+  return { calls, quickAction: async (kind, opts) => { calls.push({ kind, url: opts?.url }); return new Response(kind === "markdown" ? "# page" : new Uint8Array([137, 80, 78, 71])); } };
+}
+
+function makeEnv() { return { DB: makeD1(), SESSIONS: makeKV(), CACHE: makeKV(), SANDBOX: {}, BROWSER: makeBrowser() }; }
 
 let ipCounter = 0;
 async function call(env, method, path, { body, token, ip } = {}) {
@@ -257,13 +271,60 @@ test("project delete is owner-only", async () => {
   assert.equal((await call(env, "DELETE", `/api/projects/${p.data.id}`, { token: a.token })).status, 404);
 });
 
-test("schema.sql and migrations agree on user_id for plugins and mcp_connections", () => {
-  const schema = readFileSync("schema.sql", "utf8");
-  for (const table of ["plugins", "mcp_connections"]) {
-    const block = schema.match(new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(([\\s\\S]*?)\\);`))[1];
-    assert.match(block, /\buser_id TEXT\b/, `schema.sql ${table}.user_id`);
+test("register race on the same email answers 409, not a SQL error", async () => {
+  const env = makeEnv();
+  await register(env, "race@example.com");
+  // Simulate a second request that passed registerUser's lookup before the first one inserted.
+  const prepare = env.DB.prepare;
+  env.DB.prepare = (sql) => (/^SELECT id FROM users WHERE email/.test(sql) ? { bind: () => ({ first: async () => null }) } : prepare(sql));
+  const r = await call(env, "POST", "/api/auth/register", { body: { email: "race@example.com", password: "correct horse battery" } });
+  assert.equal(r.status, 409, JSON.stringify(r.data));
+  assert.doesNotMatch(JSON.stringify(r.data), /UNIQUE|constraint/i);
+});
+
+test("code, tools and browser routes need a token and validate input", async () => {
+  const env = makeEnv();
+  const a = await register(env, "ct@example.com");
+  const calls = globalThis.__sandboxCalls;
+  for (const [path, body] of [["/api/code/run", { code: "print(1)" }], ["/api/tools/execute", { tool: "web_search", args: { query: "x" } }], ["/api/browser/markdown", { url: "https://example.com" }], ["/api/browser/screenshot", { url: "https://example.com" }]]) {
+    assert.equal((await call(env, "POST", path, { body })).status, 401, path);
   }
-  const migrations = readdirSync("migrations").map((f) => readFileSync(join("migrations", f), "utf8")).join("\n");
-  assert.match(migrations, /ALTER TABLE plugins ADD COLUMN user_id TEXT/);
-  assert.match(migrations, /ALTER TABLE mcp_connections ADD COLUMN user_id TEXT/);
+  assert.equal(env.BROWSER.calls.length, 0);
+
+  assert.equal((await call(env, "POST", "/api/code/run", { token: a.token, body: {} })).status, 400);
+  assert.equal((await call(env, "POST", "/api/code/run", { token: a.token, body: { code: "x", language: "ruby" } })).status, 400);
+  assert.equal((await call(env, "POST", "/api/code/run", { token: a.token, body: { code: "x".repeat(100_001) } })).status, 400);
+  calls.length = 0;
+  const run = await call(env, "POST", "/api/code/run", { token: a.token, body: { code: "print(1)", language: "python" } });
+  assert.equal(run.status, 200);
+  assert.deepEqual(calls.at(-1), { op: "runCode", id: a.userId, code: "print(1)", language: "python" });
+
+  assert.equal((await call(env, "POST", "/api/tools/execute", { token: a.token, body: {} })).status, 400);
+  const t = await call(env, "POST", "/api/tools/execute", { token: a.token, body: { tool: "run_code", args: { code: "1+1", language: "javascript" } } });
+  assert.equal(t.status, 200);
+  assert.equal(calls.at(-1).id, a.userId, "tools/execute runs code as the caller");
+  assert.equal((await call(env, "POST", "/api/tools/execute", { token: a.token, body: { tool: "browser_navigate", args: { url: "http://127.0.0.1/admin" } } })).status, 400);
+
+  for (const bad of ["http://169.254.169.254/latest/meta-data", "http://10.0.0.1/", "http://[::1]/", "file:///etc/passwd", "http://localhost:8787/", 7]) {
+    assert.equal((await call(env, "POST", "/api/browser/markdown", { token: a.token, body: { url: bad } })).status, 400, String(bad));
+    assert.equal((await call(env, "POST", "/api/browser/screenshot", { token: a.token, body: { url: bad } })).status, 400, String(bad));
+  }
+  assert.equal(env.BROWSER.calls.length, 0, "no browser call for rejected URLs");
+  const md = await call(env, "POST", "/api/browser/markdown", { token: a.token, body: { url: "https://example.com/page" } });
+  assert.equal(md.status, 200);
+  assert.equal(md.data, "# page");
+  assert.deepEqual(env.BROWSER.calls.at(-1), { kind: "markdown", url: "https://example.com/page" });
+});
+
+test("migrations build the same tables and columns as schema.sql", () => {
+  const columns = (db) => Object.fromEntries(
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
+      .map(({ name }) => [name, db.prepare(`PRAGMA table_info(${name})`).all().map((c) => c.name).sort()]),
+  );
+  const fromSchema = new DatabaseSync(":memory:");
+  fromSchema.exec(readFileSync("schema.sql", "utf8"));
+  assert.deepEqual(columns(migratedDb()), columns(fromSchema));
+  for (const table of ["plugins", "mcp_connections", "missions", "projects", "conversations", "documents"]) {
+    assert.ok(columns(migratedDb())[table].includes("user_id"), `${table}.user_id`);
+  }
 });

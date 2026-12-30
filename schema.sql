@@ -123,9 +123,11 @@ CREATE TABLE IF NOT EXISTS missions (
   result TEXT,
   error TEXT,
   created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now'))
+  updated_at TEXT DEFAULT (datetime('now')),
+  user_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_missions_status ON missions(status);
+CREATE INDEX IF NOT EXISTS idx_missions_user ON missions(user_id);
 CREATE INDEX IF NOT EXISTS idx_missions_updated ON missions(updated_at);
 
 CREATE TABLE IF NOT EXISTS mission_steps (
