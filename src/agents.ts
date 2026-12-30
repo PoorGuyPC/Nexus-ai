@@ -24,12 +24,21 @@ function agentStorage(agent: AgentLike): any {
   return (agent as any).ctx?.storage;
 }
 
+/**
+ * The agents SDK applies a client's `cf_agent_state` frame straight to agent state unless this rejects it.
+ * State holds the userId that tool calls run as, so only the server may change it.
+ */
+function rejectClientState(source: unknown): void {
+  if (source !== "server") throw new Error("Agent state is server-owned");
+}
+
 export class NexusAgent extends Agent {
   systemPrompt = NEXUS_PROMPT;
   agentType = "nexus";
   models = AGENT_MODELS.nexus;
   async onConnect(c: any, ctx: ConnectionContext) { connectAgent(this as any, c, ctx); }
   async onMessage(c: any, m: WSMessage) { await handleAgentMessage(this as any, c, m); }
+  validateStateChange(_next: unknown, source: unknown) { rejectClientState(source); }
 }
 export class BuilderAgent extends Agent {
   systemPrompt = BUILDER_PROMPT;
@@ -37,6 +46,7 @@ export class BuilderAgent extends Agent {
   models = AGENT_MODELS.builder;
   async onConnect(c: any, ctx: ConnectionContext) { connectAgent(this as any, c, ctx); }
   async onMessage(c: any, m: WSMessage) { await handleAgentMessage(this as any, c, m); }
+  validateStateChange(_next: unknown, source: unknown) { rejectClientState(source); }
 }
 export class ResearcherAgent extends Agent {
   systemPrompt = RESEARCHER_PROMPT;
@@ -44,6 +54,7 @@ export class ResearcherAgent extends Agent {
   models = AGENT_MODELS.researcher;
   async onConnect(c: any, ctx: ConnectionContext) { connectAgent(this as any, c, ctx); }
   async onMessage(c: any, m: WSMessage) { await handleAgentMessage(this as any, c, m); }
+  validateStateChange(_next: unknown, source: unknown) { rejectClientState(source); }
 }
 export class CreativeAgent extends Agent {
   systemPrompt = CREATIVE_PROMPT;
@@ -51,6 +62,7 @@ export class CreativeAgent extends Agent {
   models = AGENT_MODELS.creative;
   async onConnect(c: any, ctx: ConnectionContext) { connectAgent(this as any, c, ctx); }
   async onMessage(c: any, m: WSMessage) { await handleAgentMessage(this as any, c, m); }
+  validateStateChange(_next: unknown, source: unknown) { rejectClientState(source); }
 }
 export class AnalystAgent extends Agent {
   systemPrompt = ANALYST_PROMPT;
@@ -58,6 +70,7 @@ export class AnalystAgent extends Agent {
   models = AGENT_MODELS.analyst;
   async onConnect(c: any, ctx: ConnectionContext) { connectAgent(this as any, c, ctx); }
   async onMessage(c: any, m: WSMessage) { await handleAgentMessage(this as any, c, m); }
+  validateStateChange(_next: unknown, source: unknown) { rejectClientState(source); }
 }
 
 function connectAgent(agent: AgentLike, conn: any, context: ConnectionContext): void {
@@ -72,6 +85,7 @@ function connectAgent(agent: AgentLike, conn: any, context: ConnectionContext): 
 
 async function persistTurn(
   env: any,
+  userId: string | undefined,
   conversationId: string | undefined,
   userContent: string,
   assistant: string,
@@ -81,7 +95,10 @@ async function persistTurn(
   latency: number,
   artifacts: any[],
 ) {
-  if (!conversationId || !env?.DB) return;
+  if (!conversationId || !userId || !env?.DB) return;
+  // conversationId comes from the client: only write into a conversation this user owns.
+  const owned = await env.DB.prepare("SELECT id FROM conversations WHERE id = ? AND user_id = ?").bind(conversationId, userId).first();
+  if (!owned) return;
   const artifactJson = artifacts.length ? JSON.stringify(artifacts) : null;
   await env.DB.prepare(
     "INSERT INTO messages (id, conversation_id, role, content, model, agent_type, tokens_in, tokens_out, latency_ms, artifacts) VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?)",
@@ -135,7 +152,7 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
       onComplete: async (fullText, usage) => {
         const latency = Date.now() - start;
         saveState(agent, { history: [...history, { role: "user", content }, { role: "assistant", content: fullText }].slice(-48) });
-        await persistTurn(agent.env, conversationId, content, fullText, selectedModel, agent.agentType, usage, latency, allArtifacts);
+        await persistTurn(agent.env, agent.state?.userId, conversationId, content, fullText, selectedModel, agent.agentType, usage, latency, allArtifacts);
         conn.send(JSON.stringify({ type: "response", content: fullText, model: selectedModel, agent: agent.agentType, route: route.reason, downgraded: route.downgraded, latency_ms: latency, artifacts: allArtifacts, usage, streamed: true }));
       },
       onError: (error) => conn.send(JSON.stringify({ type: "error", error: String(error) })),
@@ -176,7 +193,7 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
     const responseText = aiResponseText(result);
     saveState(agent, { history: [...history, { role: "user", content }, { role: "assistant", content: responseText }].slice(-48) });
     const usage = { input_tokens: (result as any).usage?.prompt_tokens || 0, output_tokens: (result as any).usage?.completion_tokens || 0 };
-    await persistTurn(agent.env, conversationId, content, responseText, selectedModel, agent.agentType, usage, latency, allArtifacts);
+    await persistTurn(agent.env, agent.state?.userId, conversationId, content, responseText, selectedModel, agent.agentType, usage, latency, allArtifacts);
     conn.send(JSON.stringify({ type: "response", content: responseText, model: selectedModel, agent: agent.agentType, route: route.reason, downgraded: route.downgraded, latency_ms: latency, artifacts: allArtifacts, usage }));
     return;
   }
