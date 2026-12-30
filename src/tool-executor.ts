@@ -27,7 +27,10 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
   switch (toolName) {
     case "web_search": {
       const q = encodeURIComponent(String(args?.query || ""));
-      return await browserFetchMarkdown(env, `https://html.duckduckgo.com/html/?q=${q}`);
+      const page = await browserFetchMarkdown(env, `https://html.duckduckgo.com/html/?q=${q}`);
+      // DuckDuckGo answers automated traffic with a puzzle page; that is not a search result.
+      if (/bots use DuckDuckGo too|anomaly-modal/i.test(page.result)) throw toolError("The search engine refused this automated request. Try again later, or open a known page with browser_navigate.", 502);
+      return page;
     }
     case "browser_navigate":
       return await browserFetchMarkdown(env, args.url);
@@ -38,8 +41,15 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
     case "browser_action":
       return { result: "browser_action is not implemented. Use browser_navigate, browser_extract, or browser_screenshot." };
     case "analyze_image": {
-      const r = await env.AI.run(MODELS.vision.fast, { prompt: args.question, image: args.image_url });
-      return { result: (r as any).description || aiResponseText(r) || JSON.stringify(r) };
+      // The vision model takes OpenAI-style content parts, and the image as a data URI rather than a link.
+      const image = await fetchImageDataUri(args?.image_url);
+      const r = await env.AI.run(MODELS.vision.fast, {
+        messages: [{ role: "user", content: [{ type: "text", text: String(args?.question || "Describe this image.") }, { type: "image_url", image_url: { url: image } }] }],
+        max_tokens: 2048,
+      });
+      const text = aiResponseText(r);
+      if (!text) throw toolError("The vision model returned no answer. Try again or ask a shorter question.", 502);
+      return { result: text };
     }
     case "generate_image": {
       const mm: Record<string, string> = {
@@ -98,7 +108,7 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
     case "create_artifact":
       return { result: `Artifact "${args.title}" created.`, artifact: { type: args.type, title: args.title, content: args.content, language: args.language } };
     case "translate": {
-      const r = await env.AI.run(MODELS.translation, { text: args.text, target_lang: args.target_lang, source_lang: "en" });
+      const r = await env.AI.run(MODELS.translation, { text: args.text, target_lang: args.target_lang, source_lang: args.source_lang || "en" });
       return { result: (r as any).translated_text || JSON.stringify(r) };
     }
     case "text_to_speech": {
@@ -155,6 +165,63 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
   }
 }
 
+/** An error whose message is meant for the caller; `status` is what an HTTP route would answer. */
+function toolError(message: string, status = 400): Error {
+  return Object.assign(new Error(message), { status });
+}
+
+/** Quick Action markdown answers a JSON envelope { success, result }; return the markdown itself, null for an unsuccessful envelope.
+ *  A body that is not JSON is taken as markdown already. */
+export function markdownFromQuickAction(text: string): string | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (body && typeof body === "object" && !Array.isArray(body) && "success" in body) {
+    const envelope = body as { success?: unknown; result?: unknown };
+    return envelope.success === true && typeof envelope.result === "string" ? envelope.result : null;
+  }
+  return text;
+}
+
+const MAX_IMAGE_BYTES = 5_000_000;
+const MAX_IMAGE_REDIRECTS = 3;
+
+/** Downloads a public image and returns it as a data URI. Every redirect hop is checked like the first URL. */
+async function fetchImageDataUri(raw: unknown): Promise<string> {
+  let url = assertPublicHttpUrl(raw);
+  for (let hop = 0; ; hop++) {
+    let r: Response;
+    try {
+      r = await fetch(url.toString(), { headers: { "User-Agent": "NexusAI/3.0", Accept: "image/*" }, redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    } catch {
+      throw toolError("The image could not be downloaded.", 502);
+    }
+    const location = r.headers.get("Location");
+    if (r.status >= 300 && r.status < 400 && location) {
+      await r.body?.cancel();
+      if (hop >= MAX_IMAGE_REDIRECTS) throw toolError("The image URL redirects too many times.");
+      url = assertPublicHttpUrl(new URL(location, url).toString());
+      continue;
+    }
+    const type = (r.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+    if (!r.ok || !r.body || !/^image\/(png|jpeg|webp|gif)$/.test(type)) {
+      await r.body?.cancel();
+      throw toolError(r.ok ? "That URL is not a PNG, JPEG, WebP or GIF image." : `The image host answered ${r.status}.`);
+    }
+    let binary = "";
+    let size = 0;
+    for await (const chunk of r.body as unknown as AsyncIterable<Uint8Array>) {
+      size += chunk.byteLength;
+      if (size > MAX_IMAGE_BYTES) throw toolError("The image is larger than 5 MB.");
+      for (let i = 0; i < chunk.length; i += 8192) binary += String.fromCharCode(...chunk.subarray(i, i + 8192));
+    }
+    return `data:${type};base64,${btoa(binary)}`;
+  }
+}
+
 function stripDangerousBlocks(input: string): string {
   const document = parse5.parse(input) as any;
   const blocked = new Set(["script", "style", "noscript"]);
@@ -174,10 +241,15 @@ function stripDangerousBlocks(input: string): string {
 
 async function browserFetchMarkdown(env: any, url: string): Promise<ToolCallResult> {
   const safe = assertPublicHttpUrl(url);
+  let markdown: string | null = null;
   try {
     const r = await env.BROWSER.quickAction("markdown", { url: safe.toString() });
-    return { result: (await r.text()).slice(0, 8000) };
+    if (r.ok) markdown = markdownFromQuickAction(await r.text());
   } catch {
+    // Fall through to a plain fetch below.
+  }
+  if (markdown !== null) return { result: markdown.slice(0, 8000) };
+  {
     const r = await fetch(safe.toString(), { headers: { "User-Agent": "NexusAI/3.0" }, redirect: "manual" });
     if (r.status >= 300 && r.status < 400) return { result: "Redirects are not followed." };
     const h = await r.text();

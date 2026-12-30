@@ -3,18 +3,21 @@
   "name": "nexus-ai",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-04",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application"
+    "not_found_handling": "single-page-application",
+    // Without this, a browser opening /authorize gets the chat page (the single-page fallback) and connector sign-in never starts.
+    "run_worker_first": ["/api/*", "/voice", "/mcp", "/mcp/*", "/authorize", "/oauth/*", "/.well-known/*"]
   },
   "ai": { "binding": "AI" },
   "browser": { "binding": "BROWSER", "remote": true },
   "vectorize": [{ "binding": "VECTORIZE", "index_name": "nemotron-nexus-index" }],
   "d1_databases": [{ "binding": "DB", "database_name": "nemotron-nexus-db", "database_id": "5bc163d0-0817-4f16-80d3-eab5b01170a9" }],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "nemotron-nexus-bucket" }],
-  "kv_namespaces": [{ "binding": "CACHE", "id": "a29a9a6823c24047b0aba6baeffaa4d0" }, { "binding": "SESSIONS", "id": "0139702987a340acb72738a51b9d6289" }],
+  "kv_namespaces": [{ "binding": "CACHE", "id": "a29a9a6823c24047b0aba6baeffaa4d0" }, { "binding": "SESSIONS", "id": "0139702987a340acb72738a51b9d6289" }, { "binding": "OAUTH_KV", "id": "0139702987a340acb72738a51b9d6289" }], // OAUTH_KV shares the SESSIONS namespace: the OAuth library's keys (client:, grant:, token:, ...) never start with session:
+  "ratelimits": [{ "name": "MCP_LIMITER", "namespace_id": "3301", "simple": { "limit": 60, "period": 60 } }], // per connector user
   "ai_search_namespaces": [{ "binding": "AI_SEARCH", "namespace": "default", "remote": true }],
   "durable_objects": {
     "bindings": [

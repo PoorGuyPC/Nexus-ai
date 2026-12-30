@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 
-const STUBBED = /^(agents|agents\/.*|@cloudflare\/sandbox|@cloudflare\/voice|@modelcontextprotocol\/.*|workers-ai-provider|cloudflare:.*)$/;
+const STUBBED = /^(agents|agents\/.*|@cloudflare\/sandbox|@cloudflare\/voice|@cloudflare\/workers-oauth-provider|@modelcontextprotocol\/.*|workers-ai-provider|cloudflare:.*)$/;
 // Names each stubbed package must export, read from the import statements in src/.
 function importedNames(pkg) {
   const names = new Set();
@@ -405,7 +405,7 @@ test("migrations build the same tables and columns as schema.sql", () => {
   const fromSchema = new DatabaseSync(":memory:");
   fromSchema.exec(readFileSync("schema.sql", "utf8"));
   assert.deepEqual(columns(migratedDb()), columns(fromSchema));
-  for (const table of ["plugins", "mcp_connections", "missions", "projects", "conversations", "documents"]) {
+  for (const table of ["plugins", "mcp_connections", "missions", "projects", "conversations", "documents", "artifacts"]) {
     assert.ok(columns(migratedDb())[table].includes("user_id"), `${table}.user_id`);
   }
 });
@@ -466,4 +466,19 @@ test("sandbox SDK 4xx errors keep their status; 5xx statuses from libraries stay
     assert.equal(r.status, 500);
     assert.deepEqual(r.data, { error: "Internal error" });
   } finally { globalThis.__readFileImpl = origRead; console.error = origError; }
+});
+
+test("artifacts are readable only by the user who owns them", async () => {
+  const env = makeEnv();
+  const a = await register(env, "art-a@example.com");
+  const b = await register(env, "art-b@example.com");
+  const add = env.DB.raw.prepare("INSERT INTO artifacts (id, conversation_id, type, title, content, user_id) VALUES (?, 'c1', 'code', 't', 'x', ?)");
+  add.run("mine", a.userId);
+  add.run("legacy", null);
+  assert.deepEqual((await call(env, "GET", "/api/artifacts", { token: a.token })).data.map((r) => r.id), ["mine"]);
+  assert.deepEqual((await call(env, "GET", "/api/artifacts", { token: b.token })).data, []);
+  assert.deepEqual((await call(env, "GET", "/api/artifacts?conversationId=c1", { token: b.token })).data, []);
+  assert.equal((await call(env, "GET", "/api/artifacts/mine", { token: b.token })).status, 404);
+  assert.equal((await call(env, "GET", "/api/artifacts/legacy", { token: a.token })).status, 404);
+  assert.equal((await call(env, "GET", "/api/artifacts/mine", { token: a.token })).status, 200);
 });

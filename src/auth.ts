@@ -112,6 +112,12 @@ export async function registerUser(env: any, email: string, password: string): P
 }
 
 export async function loginUser(env: any, email: string, password: string): Promise<Session | null> {
+  const user = await verifyCredentials(env, email, password);
+  return user ? createSession(env, user.id, user.email) : null;
+}
+
+/** Checks an email and password without opening a session; the MCP sign-in page issues OAuth tokens instead. */
+export async function verifyCredentials(env: any, email: string, password: string): Promise<{ id: string; email: string } | null> {
   const user = await env.DB.prepare("SELECT * FROM users WHERE email = ?")
     .bind(normalizeEmail(email))
     .first() as { id: string; email: string; password_hash: string } | null;
@@ -120,11 +126,10 @@ export async function loginUser(env: any, email: string, password: string): Prom
     return null;
   }
   const valid = await verifyPassword(password, user.password_hash);
-  if (!valid) return null;
-  return createSession(env, user.id, user.email);
+  return valid ? { id: user.id, email: user.email } : null;
 }
 
-function normalizeEmail(email: string): string {
+export function normalizeEmail(email: string): string {
   return String(email || "").trim().toLowerCase();
 }
 
