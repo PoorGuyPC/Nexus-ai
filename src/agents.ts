@@ -116,6 +116,8 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
       messages: messages.slice(1),
       agentType: agent.agentType,
       env: agent.env,
+      userId: agent.state?.userId,
+      storage: (agent as any).storage,
       onToken: (t) => conn.send(JSON.stringify({ type: "stream_token", token: t })),
       onToolCall: (tool, args) => conn.send(JSON.stringify({ type: "tool_call", tool, args })),
       onToolResult: (tool, result) => conn.send(JSON.stringify({ type: "tool_result", tool, result: String(result).slice(0, 500) })),
