@@ -34,7 +34,7 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 - Installed connectors (`mcp_connections`, migration `0005`) and installed plugins (`plugins`, migration `0006`) are read and changed only `WHERE user_id = ?`. Built-in plugins are read-only. Legacy rows with `NULL` `user_id` are no longer visible to anyone.
 - `/api/sandbox/read|write` paths are confined to `/workspace` (no `..`, NUL or backslashes); each user gets their own sandbox.
 
-Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, anonymous `/api/chat` callers get no knowledge-base, AI Search or document-ingest tools, and memory tools work only in agent (websocket) sessions.
+Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, anonymous `/api/chat` callers get no knowledge-base, AI Search or document-ingest tools, and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own agent Durable Object per agent type and `?id=`, so agent history and memory are never shared between users.
 
 Known remaining gaps:
 - `/api/search` and `/api/ai-search` still query one index shared by every signed-in user (vectors carry no owner).
