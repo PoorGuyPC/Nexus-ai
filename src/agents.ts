@@ -108,8 +108,8 @@ async function persistTurn(
   ).bind(crypto.randomUUID(), conversationId, assistant, model, agentType, usage.input_tokens || 0, usage.output_tokens || 0, latency, artifactJson).run();
   for (const artifact of artifacts) {
     await env.DB.prepare(
-      "INSERT INTO artifacts (id, conversation_id, type, title, language, content, r2_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).bind(crypto.randomUUID(), conversationId, artifact?.type || "code", artifact?.title || null, artifact?.language || null, artifact?.content || null, artifact?.r2_key || null).run();
+      "INSERT INTO artifacts (id, conversation_id, type, title, language, content, r2_key, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).bind(crypto.randomUUID(), conversationId, artifact?.type || "code", artifact?.title || null, artifact?.language || null, artifact?.content || null, artifact?.r2_key || null, userId).run();
   }
   await env.DB.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").bind(conversationId).run();
 }

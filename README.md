@@ -12,7 +12,7 @@ This is a **worker + static UI**, not a complete “AI operating system.” Seve
 | Five agent prompts / model routing | Live |
 | Auth (register/login, PBKDF2) | Live — required for sandbox, documents, plugins, stats |
 | Rate limiting | Live on API + upgrade routes |
-| MCP (`/mcp`) | Live — search/navigate/translate/knowledge. **No unauthenticated `run_code`.** |
+| MCP connector (`/mcp`) | Seven tools for Claude, ChatGPT and other MCP clients, behind OAuth sign-in and an owner-set allow list. **No `run_code`.** |
 | Sandbox / `run_code` | Live **only with a Bearer token** |
 | Connector install | Records a pending connection per user; **does not complete OAuth** |
 | `browser_action` | Explicitly unimplemented |
@@ -24,7 +24,7 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 
 ## Security notes
 
-- Sandbox, documents, plugins, search, projects, artifacts, images, missions, MCP, voice, and agent websockets require `Authorization: Bearer <token>`.
+- Sandbox, documents, plugins, search, projects, artifacts, images, missions, voice, and agent websockets require `Authorization: Bearer <token>`. `/mcp` takes only its own OAuth tokens (see below).
 - Conversation, document, and project rows are scoped to the authenticated `user_id`. Unowned (`NULL`) legacy rows are no longer world-readable.
 - Client-supplied model IDs are allowlisted against `MODELS.chat`.
 - Chat messages are capped at 8k characters.
@@ -40,11 +40,31 @@ Missions and their steps are scoped to the authenticated `user_id` (migration `0
 
 Known remaining gaps:
 - `/api/search` and `/api/ai-search` still query one index shared by every signed-in user (vectors carry no owner).
-- `/api/artifacts` is not scoped per user (the `artifacts` table has no `user_id`), and `/api/stats` is global.
-- `/mcp` runs as one shared instance with no per-user context, so its `search_knowledge` returns nothing. Connector install records (`mcp_connections`) are stored per user, but nothing connects to them yet.
+- `/api/stats` is global.
+- `/api/chat` is public by design, so anyone can use the owner's Workers AI and Browser Run quota through it (100 requests an hour per IP).
+- Connector install records (`mcp_connections`) are stored per user, but nothing connects to them yet.
 - `browser_action` is unimplemented.
 
-`npm test` runs route tests against the real Worker fetch handler with an in-memory D1 and KV (Node 22+).
+`npm test` runs route tests against the real Worker fetch handler with an in-memory D1 and KV, then signs in to `/mcp` and calls every tool with the official MCP clients against a local `wrangler dev` (Node 22+). Workers AI, Browser Run and Vectorize are faked there.
+
+## Connect Claude and ChatGPT
+
+The connector address is `https://<your-worker-host>/mcp`, with no slash at the end. Before the first connection, once:
+
+1. Apply the migrations: `npm run db:init`.
+2. Create your Nexus account (the password needs 10 characters or more). The leading space keeps it out of most shells' history:
+   ```bash
+    curl https://<your-worker-host>/api/auth/register -H 'Content-Type: application/json' -d '{"email":"you@example.com","password":"your password"}'
+   ```
+   If it answers `Email already registered` and that wasn't you, use another address: Nexus does not verify emails.
+3. Only after that, add that email as a **secret** named `MCP_ALLOWED_EMAILS` (`npx wrangler secret put MCP_ALLOWED_EMAILS`, or in the dashboard under the Worker's Settings, Variables and Secrets). Separate several with commas. Use a secret and not a plain variable, because a deploy removes plain variables set in the dashboard. While it is unset, nobody can connect.
+
+Then add the address in each app and sign in with that account on the page Nexus opens:
+
+- **Claude:** Connectors, **+ Add**, **Add custom connector**. Keep OAuth as the sign-in method.
+- **ChatGPT (web):** Plugins, **+**, **Add custom MCP server**. Choose OAuth.
+
+Taking an email off the list cuts off its connected apps at once. Tools: `web_search`, `browser_navigate`, `analyze_image`, `search_knowledge`, `translate`, `create_artifact`, `get_artifact`. Each user gets 60 requests a minute.
 
 ## Deploy
 
@@ -56,7 +76,7 @@ Known remaining gaps:
    - Queue: `nemotron-nexus-docs`
 2. Put real IDs in `wrangler.jsonc` (replace every `REPLACE_WITH_...`). Deploy **will fail** while placeholders remain.
 3. Deploys run through Cloudflare Workers Builds, which is connected to this repo and builds every push to `main`. No GitHub Actions secrets are needed.
-4. `npm run db:init` then push `main`. It applies every pending file in `migrations/` in order (`0004_missions` creates the mission tables that `0005` alters; `0006` adds `plugins.user_id`, which the plugin routes need). `npm test` checks that the migrations and `schema.sql` describe the same tables.
+4. `npm run db:init` then push `main`. It applies every pending file in `migrations/` in order (`0004_missions` creates the mission tables that `0005` alters; `0006` adds `plugins.user_id`, which the plugin routes need; `0007` adds `artifacts.user_id`, which the artifact routes and MCP tools need). `npm test` checks that the migrations and `schema.sql` describe the same tables.
 
 ```bash
 npm install
@@ -73,10 +93,10 @@ Wrangler / workerd does **not** work on Termux.
 - Sandbox exec, code run, document ingest, plugin mutation, and listing all conversations require `Authorization: Bearer <token>`.
 - Browser/fetch tools reject localhost, link-local, and RFC1918 targets.
 - Passwords are PBKDF2-SHA-256 (100k). Legacy `salt:sha256` hashes still verify.
-- Public MCP no longer exposes code execution.
+- MCP does not expose code execution.
 
 ## Endpoints
 
 - WebSocket: `/api/agent/:type`, `/voice`
-- MCP: `/mcp`
+- MCP: `/mcp`, with OAuth at `/authorize`, `/oauth/*` and `/.well-known/oauth-*`
 - REST under `/api/` (`/health`, `/chat`, `/models`, `/auth/*`, gated `/sandbox/*`, `/code/run`, `/documents`, …)

@@ -13,11 +13,12 @@
     "check:model-routing": "node scripts/check-model-routing.mjs",
     "check:agent-persistence": "node scripts/check-agent-persistence.mjs",
     "check:security-routes": "node scripts/check-security-routes.mjs",
-    "test": "node --test test/routes.test.mjs"
+    "test": "node --test test/routes.test.mjs test/mcp.test.mjs"
   },
   "dependencies": {
     "agents": "^0.33.0",
     "@cloudflare/voice": "latest",
+    "@cloudflare/workers-oauth-provider": "^1.5.0",
     "ai": "^7.0.0",
     "workers-ai-provider": "^4.0.0",
     "@modelcontextprotocol/client": "2.4.0",

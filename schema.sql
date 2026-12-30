@@ -62,9 +62,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
   language TEXT,
   content TEXT,
   r2_key TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
+  created_at TEXT DEFAULT (datetime('now')),
+  user_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_conv ON artifacts(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_user ON artifacts(user_id);
 
 CREATE TABLE IF NOT EXISTS mcp_connections (
   id TEXT PRIMARY KEY,
