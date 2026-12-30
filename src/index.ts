@@ -24,9 +24,10 @@ const AUTH_PREFIXES = ["/api/sandbox", "/api/code/", "/api/tools/execute", "/api
 function needsAuth(path: string, _method: string): boolean { return AUTH_PREFIXES.some((p) => path === p || path.startsWith(p)); }
 const AUTH_RATE_LIMITED = ["/api/auth/register", "/api/auth/login"];
 function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response { return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", ...extra } }); }
-/** Errors thrown with a numeric status (clientError, requireSession, auth/plugin validation) are meant for the client.
- *  Anything else (D1, sandbox, browser, TypeError) is internal: log it and answer a generic 500 without the raw text. */
-function httpError(err: unknown): Response { const status = (err as { status?: unknown })?.status; if (typeof status === "number" && status >= 400 && status < 600) return json({ error: err instanceof Error ? err.message : "Request failed" }, status); console.error("Unhandled API error:", err); return json({ error: "Internal error" }, 500); }
+/** Errors thrown with a 4xx status (clientError, requireSession, auth/plugin validation) are meant for the client, and so are
+ *  Sandbox SDK errors with a 4xx httpStatus (file not found, is a directory: caused by the caller's own path).
+ *  Anything else (D1, 5xx from any library, browser, TypeError) is internal: log it and answer a generic 500 without the raw text. */
+function httpError(err: unknown): Response { const e = err as { status?: unknown; httpStatus?: unknown } | null; const status = typeof e?.status === "number" ? e.status : typeof e?.httpStatus === "number" ? e.httpStatus : undefined; if (status !== undefined && status >= 400 && status < 500) return json({ error: err instanceof Error ? err.message : "Request failed" }, status); console.error("Unhandled API error:", err); return json({ error: "Internal error" }, 500); }
 function badRequest(message: string, status = 400): Error { return Object.assign(new Error(message), { status }); }
 /** Optional text field: undefined/null -> fallback; otherwise must be a string of at most max chars (trimmed). */
 function textField(value: unknown, field: string, max: number, fallback = ""): string { if (value === undefined || value === null || value === "") return fallback; if (typeof value !== "string") throw badRequest(`${field} must be a string`); const v = value.trim(); if (v.length > max) throw badRequest(`${field} too long (max ${max} chars)`); return v || fallback; }
@@ -164,11 +165,18 @@ async function handleApi(request: Request, env: Env, path: string, url: URL, ok:
     return ok({ path: safePath, content: f.content, encoding: f.encoding ?? "utf-8" });
   }
   if (path === "/api/tools/execute" && request.method === "POST") { const user = requireSession(session); const { tool, args } = await parseJson<any>(request); if (typeof tool !== "string" || !tool || tool.length > 64) return ok({ error: "tool required" }, 400); if (args !== undefined && args !== null && (typeof args !== "object" || Array.isArray(args))) return ok({ error: "args must be an object" }, 400); if (JSON.stringify(args ?? {}).length > LIMITS.toolArgsBytes) return ok({ error: "args too large" }, 413); return ok(await executeTool(tool, args ?? {}, env, { userId: user.userId })); }
-  if (path === "/api/browser/screenshot" && request.method === "POST") { requireSession(session); const { url: t } = await parseJson<any>(request); const safe = assertPublicHttpUrl(t); const r = await (env.BROWSER as any).quickAction("screenshot", { url: safe.toString() }); return new Response(r.body, { headers: { "Content-Type": "image/png", ...rlH } }); }
-  if (path === "/api/browser/markdown" && request.method === "POST") { requireSession(session); const { url: t } = await parseJson<any>(request); const safe = assertPublicHttpUrl(t); const r = await (env.BROWSER as any).quickAction("markdown", { url: safe.toString() }); return new Response(r.body, { headers: { "Content-Type": "text/markdown; charset=utf-8", ...rlH } }); }
+  if (path === "/api/browser/screenshot" && request.method === "POST") { requireSession(session); const { url: t } = await parseJson<any>(request); const safe = assertPublicHttpUrl(t); const r: Response = await (env.BROWSER as any).quickAction("screenshot", { url: safe.toString() }); if (!r.ok) return browserFailed(r, rlH); const type = r.headers.get("Content-Type") || ""; return new Response(r.body, { headers: { "Content-Type": /^image\//i.test(type) ? type : "image/png", "Cache-Control": "no-store", ...rlH } }); }
+  if (path === "/api/browser/markdown" && request.method === "POST") { requireSession(session); const { url: t } = await parseJson<any>(request); const safe = assertPublicHttpUrl(t); const r: Response = await (env.BROWSER as any).quickAction("markdown", { url: safe.toString() }); if (!r.ok) return browserFailed(r, rlH); const md = markdownFromQuickAction(await r.text()); if (md === null) return browserFailed(r, rlH); return new Response(md, { headers: { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store", ...rlH } }); }
   if (path.startsWith("/api/projects/") && request.method === "DELETE") { const user = requireSession(session); const id = path.split("/")[3]; const r = await env.DB.prepare("DELETE FROM projects WHERE id = ? AND user_id = ?").bind(id, user.userId).run(); if (!(r.meta?.changes ?? 0)) return ok({ error: "Not found" }, 404); return ok({ ok: true }); }
   return new Response("Not found", { status: 404, headers: rlH });
 }
+
+/** Browser Run answered an error (target unreachable, timeout, quota): say so with 502 instead of relaying its body as a 200 page or PNG. */
+function browserFailed(r: Response, rlH: Record<string, string>): Response { console.error("Browser Run quick action failed:", r.status); return json({ error: "Browser request failed" }, 502, rlH); }
+
+/** Quick Action markdown answers a JSON envelope { success, result }; return the markdown itself, null for an unsuccessful envelope.
+ *  A body that is not JSON is taken as markdown already. */
+function markdownFromQuickAction(text: string): string | null { let body: unknown; try { body = JSON.parse(text); } catch { return text; } if (body && typeof body === "object" && !Array.isArray(body) && "success" in body) { const envelope = body as { success?: unknown; result?: unknown }; return envelope.success === true && typeof envelope.result === "string" ? envelope.result : null; } return text; }
 
 /** POSIX single-quote one argument so /api/sandbox/exec args cannot inject extra shell syntax. */
 function shellQuote(arg: string): string { return "'" + arg.replace(/'/g, "'\\''") + "'"; }

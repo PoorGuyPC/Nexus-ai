@@ -36,7 +36,7 @@ export function getSandbox(_ns, id) {
   return {
     exec: async (command, options) => { sandboxCalls.push({ op: "exec", id, command, options }); return { stdout: "ok", stderr: "", exitCode: 0 }; },
     writeFile: async (path, content) => { sandboxCalls.push({ op: "write", id, path, content }); return { success: true }; },
-    readFile: async (path) => { sandboxCalls.push({ op: "read", id, path }); return { success: true, path, content: "hello", encoding: "utf-8" }; },
+    readFile: async (path) => { sandboxCalls.push({ op: "read", id, path }); if (globalThis.__readFileImpl) return globalThis.__readFileImpl(path); return { success: true, path, content: "hello", encoding: "utf-8" }; },
     createCodeContext: async (opts) => ({ id: "ctx", ...opts }),
     runCode: async (code, opts) => { sandboxCalls.push({ op: "runCode", id, code, language: opts?.context?.language }); return { logs: { stdout: ["ran"], stderr: [] }, results: [] }; },
   };
@@ -407,4 +407,52 @@ test("migrations build the same tables and columns as schema.sql", () => {
   for (const table of ["plugins", "mcp_connections", "missions", "projects", "conversations", "documents"]) {
     assert.ok(columns(migratedDb())[table].includes("user_id"), `${table}.user_id`);
   }
+});
+
+test("browser routes unwrap the markdown envelope and turn Browser Run errors into 502", async () => {
+  const env = makeEnv();
+  const a = await register(env, "br@example.com");
+  const post = (path) => call(env, "POST", path, { token: a.token, body: { url: "https://example.com/" } });
+  const replies = [];
+  env.BROWSER.quickAction = async () => replies.shift();
+
+  replies.push(Response.json({ success: true, result: "# Example Domain" }));
+  let r = await post("/api/browser/markdown");
+  assert.equal(r.status, 200);
+  assert.equal(r.data, "# Example Domain");
+  assert.match(r.headers.get("Content-Type"), /^text\/markdown/);
+
+  replies.push(Response.json({ success: false, errors: [{ message: "net::ERR_NAME_NOT_RESOLVED" }] }));
+  r = await post("/api/browser/markdown");
+  assert.equal(r.status, 502);
+  assert.deepEqual(r.data, { error: "Browser request failed" });
+
+  replies.push(Response.json({ success: false, errors: [{ message: "timeout" }] }, { status: 422 }));
+  r = await post("/api/browser/screenshot");
+  assert.equal(r.status, 502, "an error JSON must not be served as a 200 image/png");
+
+  replies.push(new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "Content-Type": "image/jpeg" } }));
+  r = await post("/api/browser/screenshot");
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("Content-Type"), "image/jpeg");
+});
+
+test("sandbox SDK 4xx errors keep their status; 5xx statuses from libraries stay a generic 500", async () => {
+  const env = makeEnv();
+  const a = await register(env, "sx@example.com");
+  const sandboxError = (httpStatus, message) => Object.assign(new Error(message), { httpStatus });
+  // getSandbox is the test stub; patch readFile for this test only.
+  const origRead = globalThis.__readFileImpl;
+  globalThis.__readFileImpl = async () => { throw sandboxError(404, "File not found: /workspace/missing.txt"); };
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    let r = await call(env, "POST", "/api/sandbox/read", { token: a.token, body: { path: "missing.txt" } });
+    assert.equal(r.status, 404);
+    assert.match(r.data.error, /File not found/);
+    globalThis.__readFileImpl = async () => { throw Object.assign(new Error("container exploded at 10.1.2.3"), { status: 503 }); };
+    r = await call(env, "POST", "/api/sandbox/read", { token: a.token, body: { path: "x.txt" } });
+    assert.equal(r.status, 500);
+    assert.deepEqual(r.data, { error: "Internal error" });
+  } finally { globalThis.__readFileImpl = origRead; console.error = origError; }
 });
