@@ -61,15 +61,23 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
       return { result: "Image generated but could not be stored." };
     }
     case "search_knowledge": {
-      const emb = await env.AI.run(MODELS.embeddings.primary, { text: [args.query] });
+      // Vectors carry no owner, so keep only matches from documents this user owns (D1 documents.user_id).
+      if (!ctx?.userId) return { result: "Sign in to search your knowledge base." };
+      const emb = await env.AI.run(MODELS.embeddings.primary, { text: [String(args?.query || "")] });
       const v = (emb as any).data?.[0] ?? [];
-      const r = await env.VECTORIZE.query(v, { topK: 5, returnMetadata: "all" });
-      if (!r.matches?.length) return { result: "No relevant documents found." };
-      return {
-        result: r.matches.filter((m: any) => m.score > 0.5).map((m: any, i: number) => `[${i + 1}] ${m.metadata?.text ?? ""}`).join("\n\n") || "No results.",
-      };
+      const r = await env.VECTORIZE.query(v, { topK: 20, returnMetadata: "all" });
+      const docIds = [...new Set((r.matches ?? []).map((m: any) => String(m.metadata?.documentId ?? "")).filter(Boolean))];
+      if (!docIds.length) return { result: "No relevant documents found." };
+      const owned = await env.DB.prepare(`SELECT id FROM documents WHERE user_id = ? AND id IN (${docIds.map(() => "?").join(", ")})`)
+        .bind(ctx.userId, ...docIds)
+        .all();
+      const ownedIds = new Set((owned.results ?? []).map((row: any) => String(row.id)));
+      const mine = (r.matches ?? []).filter((m: any) => m.score > 0.5 && ownedIds.has(String(m.metadata?.documentId ?? ""))).slice(0, 5);
+      return { result: mine.map((m: any, i: number) => `[${i + 1}] ${m.metadata?.text ?? ""}`).join("\n\n") || "No relevant documents found." };
     }
     case "ai_search": {
+      // The AI Search index is shared, so it is only offered to signed-in users, as on /api/ai-search.
+      if (!ctx?.userId) return { result: "Sign in to use AI Search." };
       try {
         return { result: JSON.stringify(await env.AI_SEARCH.search({ query: args.query })) };
       } catch {
@@ -77,13 +85,14 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
       }
     }
     case "ingest_document": {
+      if (!ctx?.userId) return { result: "Sign in to add documents to your knowledge base." };
       const id = crypto.randomUUID();
       const key = `documents/${id}/inline.txt`;
       await env.BUCKET.put(key, args.text);
       await env.DB.prepare("INSERT INTO documents (id, source, source_key, title, status, user_id) VALUES (?, 'upload', ?, ?, 'pending', ?)")
-        .bind(id, key, args.title || "Inline text", ctx?.userId || null)
+        .bind(id, key, args.title || "Inline text", ctx.userId)
         .run();
-      await env.DOC_QUEUE.send({ documentId: id, source: "r2", sourceKey: key, title: args.title || "Inline text" });
+      await env.DOC_QUEUE.send({ documentId: id, source: "r2", sourceKey: key, title: args.title || "Inline text", userId: ctx.userId });
       return { result: `Document queued. ID: ${id}` };
     }
     case "create_artifact":
@@ -110,7 +119,8 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
       return { result: (r as any).text || JSON.stringify(r) };
     }
     case "save_memory": {
-      if (ctx?.storage) await ctx.storage.put(`memory:${args.key}`, args.value);
+      if (!ctx?.storage) return { result: "Memory not available." };
+      await ctx.storage.put(`memory:${args.key}`, args.value);
       return { result: `Memory saved: ${args.key}` };
     }
     case "get_memory": {
