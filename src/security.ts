@@ -58,6 +58,7 @@ function clientError(message: string): Error {
  */
 export function assertPublicHttpUrl(raw: unknown): URL {
   if (typeof raw !== "string" || !raw.trim()) throw clientError("URL required");
+  if (raw.length > 2048) throw clientError("URL too long");
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -109,11 +110,15 @@ export function toHex(bytes: Uint8Array): string {
  * @throws Error with status 400 if JSON is invalid
  */
 export async function parseJson<T = Record<string, unknown>>(request: Request): Promise<T> {
+  let body: unknown;
   try {
-    return (await request.json()) as T;
+    body = await request.json();
   } catch {
     throw clientError("Invalid JSON body");
   }
+  // Every route destructures an object; null, arrays and primitives would otherwise throw a TypeError (500).
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw clientError("JSON object body required");
+  return body as T;
 }
 
 export function assertSafeObjectKey(raw: unknown): string {
@@ -123,4 +128,33 @@ export function assertSafeObjectKey(raw: unknown): string {
     throw clientError("Invalid object key");
   }
   return key;
+}
+
+export const SANDBOX_ROOT = "/workspace";
+
+/**
+ * Normalizes a sandbox file path and confines it to SANDBOX_ROOT.
+ * Relative paths resolve under /workspace; absolute paths must already be under it.
+ * Rejects "..", NUL, backslashes and over-long paths so a caller cannot reach
+ * /etc, /proc or the container runtime through /api/sandbox/read|write.
+ * @param raw Path supplied by the client
+ * @returns Absolute, normalized path under /workspace
+ * @throws Error with status 400 if the path is missing, malformed or escapes the root
+ */
+export function assertSafeSandboxPath(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) throw clientError("path required");
+  const input = raw.trim();
+  if (input.length > 1024 || input.includes("\0") || input.includes("\\")) throw clientError("Invalid sandbox path");
+  const absolute = input.startsWith("/");
+  const segments = input.split("/").filter((s) => s !== "" && s !== ".");
+  if (segments.some((s) => s === "..")) throw clientError("Invalid sandbox path");
+  const rootSegments = SANDBOX_ROOT.split("/").filter(Boolean);
+  if (absolute) {
+    const underRoot = rootSegments.every((s, i) => segments[i] === s);
+    if (!underRoot) throw clientError(`Sandbox paths must be under ${SANDBOX_ROOT}`);
+    if (segments.length === rootSegments.length) throw clientError("Sandbox path must name a file");
+    return "/" + segments.join("/");
+  }
+  if (!segments.length) throw clientError("Sandbox path must name a file");
+  return SANDBOX_ROOT + "/" + segments.join("/");
 }
