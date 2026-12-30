@@ -105,7 +105,8 @@ function makeKV() {
 
 function makeBrowser() {
   const calls = [];
-  return { calls, quickAction: async (kind, opts) => { calls.push({ kind, url: opts?.url }); return new Response(kind === "markdown" ? "# page" : new Uint8Array([137, 80, 78, 71])); } };
+  return { calls, quickAction: async (kind, opts) => { calls.push({ kind, url: opts?.url }); // Same shapes as the real binding: markdown is a JSON envelope { success, result }; screenshot is image bytes.
+    return kind === "markdown" ? Response.json({ success: true, result: "# page" }) : new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "Content-Type": "image/png" } }); } };
 }
 
 function makeEnv() { return { DB: makeD1(), SESSIONS: makeKV(), CACHE: makeKV(), SANDBOX: {}, BROWSER: makeBrowser() }; }
@@ -450,6 +451,16 @@ test("sandbox SDK 4xx errors keep their status; 5xx statuses from libraries stay
     let r = await call(env, "POST", "/api/sandbox/read", { token: a.token, body: { path: "missing.txt" } });
     assert.equal(r.status, 404);
     assert.match(r.data.error, /File not found/);
+    // What a SandboxError looks like after the Durable Object RPC hop: the httpStatus getter lives on the
+    // SandboxError prototype and is lost; only own serializable fields (message, errorResponse) arrive.
+    globalThis.__readFileImpl = async () => { throw Object.assign(new Error("File not found: /workspace/gone.txt"), { errorResponse: { code: "FILE_NOT_FOUND", message: "File not found: /workspace/gone.txt", httpStatus: 404 } }); };
+    r = await call(env, "POST", "/api/sandbox/read", { token: a.token, body: { path: "gone.txt" } });
+    assert.equal(r.status, 404, "RPC-shaped sandbox error keeps its 4xx status");
+    assert.match(r.data.error, /File not found/);
+    globalThis.__readFileImpl = async () => { throw Object.assign(new Error("container at 10.9.9.9 crashed"), { errorResponse: { code: "INTERNAL_ERROR", httpStatus: 500 } }); };
+    r = await call(env, "POST", "/api/sandbox/read", { token: a.token, body: { path: "y.txt" } });
+    assert.equal(r.status, 500);
+    assert.deepEqual(r.data, { error: "Internal error" });
     globalThis.__readFileImpl = async () => { throw Object.assign(new Error("container exploded at 10.1.2.3"), { status: 503 }); };
     r = await call(env, "POST", "/api/sandbox/read", { token: a.token, body: { path: "x.txt" } });
     assert.equal(r.status, 500);

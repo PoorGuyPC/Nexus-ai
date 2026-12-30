@@ -25,9 +25,11 @@ function needsAuth(path: string, _method: string): boolean { return AUTH_PREFIXE
 const AUTH_RATE_LIMITED = ["/api/auth/register", "/api/auth/login"];
 function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response { return new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", ...extra } }); }
 /** Errors thrown with a 4xx status (clientError, requireSession, auth/plugin validation) are meant for the client, and so are
- *  Sandbox SDK errors with a 4xx httpStatus (file not found, is a directory: caused by the caller's own path).
+ *  Sandbox SDK errors with a 4xx httpStatus (file not found, is a directory: caused by the caller's own path). A SandboxError's
+ *  httpStatus is a prototype getter over errorResponse.httpStatus; after the Durable Object RPC hop only the own errorResponse
+ *  field survives, so both are read.
  *  Anything else (D1, 5xx from any library, browser, TypeError) is internal: log it and answer a generic 500 without the raw text. */
-function httpError(err: unknown): Response { const e = err as { status?: unknown; httpStatus?: unknown } | null; const status = typeof e?.status === "number" ? e.status : typeof e?.httpStatus === "number" ? e.httpStatus : undefined; if (status !== undefined && status >= 400 && status < 500) return json({ error: err instanceof Error ? err.message : "Request failed" }, status); console.error("Unhandled API error:", err); return json({ error: "Internal error" }, 500); }
+function httpError(err: unknown): Response { const e = err as { status?: unknown; httpStatus?: unknown; errorResponse?: { httpStatus?: unknown } } | null; const sdk = e?.httpStatus ?? e?.errorResponse?.httpStatus; const status = typeof e?.status === "number" ? e.status : typeof sdk === "number" ? sdk : undefined; if (status !== undefined && status >= 400 && status < 500) return json({ error: err instanceof Error ? err.message : "Request failed" }, status); console.error("Unhandled API error:", err); return json({ error: "Internal error" }, 500); }
 function badRequest(message: string, status = 400): Error { return Object.assign(new Error(message), { status }); }
 /** Optional text field: undefined/null -> fallback; otherwise must be a string of at most max chars (trimmed). */
 function textField(value: unknown, field: string, max: number, fallback = ""): string { if (value === undefined || value === null || value === "") return fallback; if (typeof value !== "string") throw badRequest(`${field} must be a string`); const v = value.trim(); if (v.length > max) throw badRequest(`${field} too long (max ${max} chars)`); return v || fallback; }
