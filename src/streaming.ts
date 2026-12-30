@@ -118,7 +118,7 @@ export async function streamChat(config: StreamConfig): Promise<void> {
     }
     try {
       const result = await config.env.AI.run(config.model, {
-        messages: config.messages,
+        messages: [{ role: "system", content: config.systemPrompt }, ...config.messages],
         tools: tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } })),
         max_tokens: 4096,
         temperature: 0.7,
