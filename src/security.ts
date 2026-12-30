@@ -58,6 +58,7 @@ function clientError(message: string): Error {
  */
 export function assertPublicHttpUrl(raw: unknown): URL {
   if (typeof raw !== "string" || !raw.trim()) throw clientError("URL required");
+  if (raw.length > 2048) throw clientError("URL too long");
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -109,11 +110,15 @@ export function toHex(bytes: Uint8Array): string {
  * @throws Error with status 400 if JSON is invalid
  */
 export async function parseJson<T = Record<string, unknown>>(request: Request): Promise<T> {
+  let body: unknown;
   try {
-    return (await request.json()) as T;
+    body = await request.json();
   } catch {
     throw clientError("Invalid JSON body");
   }
+  // Every route destructures an object; null, arrays and primitives would otherwise throw a TypeError (500).
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw clientError("JSON object body required");
+  return body as T;
 }
 
 export function assertSafeObjectKey(raw: unknown): string {

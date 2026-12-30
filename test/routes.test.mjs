@@ -1,4 +1,4 @@
-// Route tests for the restored /api/auth, /api/connectors, /api/plugins and /api/sandbox routes.
+// Route tests for the restored /api/auth, /api/connectors, /api/plugins, /api/sandbox, code/tools/browser routes, input limits and error mapping.
 // Bundles src/index.ts with esbuild (already installed as a wrangler dependency), stubs the
 // Workers-only packages (Durable Object base classes, Sandbox, MCP, voice), and drives the real
 // Worker fetch handler with an in-memory D1 (node:sqlite, built from migrations/) and KV.
@@ -314,6 +314,86 @@ test("code, tools and browser routes need a token and validate input", async () 
   assert.equal(md.status, 200);
   assert.equal(md.data, "# page");
   assert.deepEqual(env.BROWSER.calls.at(-1), { kind: "markdown", url: "https://example.com/page" });
+});
+
+test("text fields, step counts, tool args and ingest bodies are size-limited", async () => {
+  const env = makeEnv();
+  const puts = [];
+  env.BUCKET = { put: async (key, value) => { puts.push(key); } };
+  env.DOC_QUEUE = { send: async () => {} };
+  const a = await register(env, "lim@example.com");
+  const post = (path, body) => call(env, "POST", path, { token: a.token, body });
+  assert.equal((await post("/api/projects", { name: "P", description: "d".repeat(2001) })).status, 400);
+  assert.equal((await post("/api/projects", { name: { not: "a string" } })).status, 400, "object name is a 400, not a D1 type error");
+  assert.equal((await post("/api/projects", { name: "P", description: "ok", systemPrompt: "s" })).status, 200);
+  assert.equal((await post("/api/conversations", { title: "t".repeat(201) })).status, 400);
+  assert.equal((await post("/api/conversations", { title: "Mine" })).status, 200);
+  assert.equal((await post("/api/missions", { goal: "g".repeat(2001) })).status, 400);
+  const tooMany = Array.from({ length: 51 }, (_, i) => ({ task: `t${i}` }));
+  assert.equal((await post("/api/missions", { goal: "g", steps: tooMany })).status, 400);
+  // One oversized step rejects the whole request before the mission row is written.
+  assert.equal((await post("/api/missions", { goal: "half", steps: [{ task: "ok" }, { task: "x".repeat(8001) }] })).status, 400);
+  assert.equal((await call(env, "GET", "/api/missions", { token: a.token })).data.length, 0, "no half-created mission");
+  const m = await post("/api/missions", { goal: "g", steps: [{ task: "one" }] });
+  assert.equal(m.status, 201);
+  assert.equal((await post(`/api/missions/${m.data.id}/steps`, { task: "neg", index: -5 })).status, 400);
+  const dup = await post(`/api/missions/${m.data.id}/steps`, { task: "dup", index: 0 });
+  assert.equal(dup.status, 409, JSON.stringify(dup.data));
+  assert.doesNotMatch(JSON.stringify(dup.data), /D1|UNIQUE|constraint/i);
+  assert.equal((await post(`/api/missions/${m.data.id}/steps`, { task: "two" })).status, 201);
+  assert.equal((await post("/api/ingest", { text: "x".repeat(900_001) })).status, 413);
+  assert.equal((await post("/api/ingest", { text: { a: 1 } })).status, 400);
+  assert.equal((await post("/api/ingest", { text: "hello", title: "t".repeat(201) })).status, 400);
+  assert.equal((await post("/api/ingest", { text: "hello" })).status, 200);
+  assert.equal((await post("/api/tools/execute", { tool: "web_search", args: "not an object" })).status, 400);
+  assert.equal((await post("/api/tools/execute", { tool: "run_code", args: { code: "x".repeat(100_001) } })).status, 413);
+  assert.equal((await post("/api/browser/markdown", { url: "https://example.com/" + "a".repeat(2048) })).status, 400);
+  for (const body of [null, [], 7, "str"]) assert.equal((await post("/api/projects", body)).status, 400, `body ${JSON.stringify(body)}`);
+});
+
+test("uploads: bad bodies are 400 and file names are reduced to one safe segment", async () => {
+  const env = makeEnv();
+  const puts = [];
+  env.BUCKET = { put: async (key) => { puts.push(key); } };
+  env.DOC_QUEUE = { send: async () => {} };
+  const a = await register(env, "up@example.com");
+  const raw = (body, type) => worker.fetch(new Request("https://nexus.test/api/documents", { method: "POST", headers: { Authorization: `Bearer ${a.token}`, "Content-Type": type, "CF-Connecting-IP": "203.0.113.250" }, body }), env, {});
+  assert.equal((await raw(JSON.stringify({ file: "x" }), "application/json")).status, 400);
+  const fd = new FormData();
+  fd.append("file", new File(["hi"], "../../evil name?.txt"));
+  const r = await worker.fetch(new Request("https://nexus.test/api/documents", { method: "POST", headers: { Authorization: `Bearer ${a.token}`, "CF-Connecting-IP": "203.0.113.251" }, body: fd }), env, {});
+  assert.equal(r.status, 200, await r.clone().text());
+  assert.match(puts.at(-1), /^documents\/[0-9a-f-]{36}\/evil name_\.txt$/);
+  const textOnly = new FormData();
+  textOnly.append("file", "just a string");
+  assert.equal((await worker.fetch(new Request("https://nexus.test/api/documents", { method: "POST", headers: { Authorization: `Bearer ${a.token}`, "CF-Connecting-IP": "203.0.113.252" }, body: textOnly }), env, {})).status, 400);
+});
+
+test("internal errors are a generic 500; prototype keys are not agents", async () => {
+  const env = makeEnv();
+  const a = await register(env, "err@example.com");
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.map(String).join(" "));
+  try {
+    const prepare = env.DB.prepare;
+    env.DB.prepare = (sql) => (/FROM projects/.test(sql) ? (() => { throw new Error("D1_ERROR: no such table: projects: SQLITE_ERROR"); })() : prepare(sql));
+    const r = await call(env, "GET", "/api/projects", { token: a.token });
+    assert.equal(r.status, 500);
+    assert.deepEqual(r.data, { error: "Internal error" });
+    assert.ok(logged.some((l) => l.includes("no such table")), "details are logged server-side");
+  } finally { console.error = origError; }
+  for (const path of ["/api/connectors/%E0%A4%A", "/api/plugins/%zz"]) {
+    const r = await call(env, "DELETE", path, { token: a.token });
+    assert.equal(r.status, 400, path);
+  }
+  for (const agent of ["hasOwnProperty", "constructor", "__proto__", "toString"]) {
+    const c = await call(env, "POST", "/api/chat", { body: { message: "hi", agent } });
+    assert.equal(c.status, 400, agent);
+    assert.deepEqual(c.data, { error: "Unknown agent" });
+    const ws = await worker.fetch(new Request(`https://nexus.test/api/agent/${agent}`, { headers: { Upgrade: "websocket", Authorization: `Bearer ${a.token}`, "CF-Connecting-IP": "203.0.113.253" } }), env, {});
+    assert.equal(ws.status, 404, `ws ${agent}`);
+  }
 });
 
 test("migrations build the same tables and columns as schema.sql", () => {

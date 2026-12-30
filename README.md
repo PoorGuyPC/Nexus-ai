@@ -33,6 +33,8 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 - `/api/auth/register` and `/api/auth/login` are the only public credential routes; they share a tighter per-IP bucket (10 requests / 15 min) on top of the global API limit. Every other `/api/auth/*`, `/api/connectors*`, `/api/plugins*`, `/api/sandbox/*`, `/api/code/run`, `/api/tools/execute` and `/api/browser/*` route needs a Bearer token.
 - Installed connectors (`mcp_connections`, migration `0005`) and installed plugins (`plugins`, migration `0006`) are read and changed only `WHERE user_id = ?`. Built-in plugins are read-only. Legacy rows with `NULL` `user_id` are no longer visible to anyone.
 - `/api/sandbox/read|write` paths are confined to `/workspace` (no `..`, NUL or backslashes); each user gets their own sandbox.
+- Text inputs are capped (titles/names 200, descriptions 2k, goals 2k, step tasks and system prompts 8k chars; at most 50 steps per mission; inline ingest 900 KB; tool args 100 KB; URLs 2048). Uploaded file names are reduced to one safe path segment.
+- Errors meant for the client keep their 4xx status and message; anything else (D1, sandbox, browser bindings) is logged and answered as a generic 500 `Internal error`.
 
 Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, anonymous `/api/chat` callers get no knowledge-base, AI Search or document-ingest tools, and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own agent Durable Object per agent type and `?id=`, so agent history and memory are never shared between users.
 
