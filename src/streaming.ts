@@ -1,8 +1,11 @@
-import { jsonSchema, streamText } from "ai";
+import { jsonSchema, stepCountIs, streamText, tool } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 import { getToolsForAgent } from "./tools";
 import { executeTool } from "./tool-executor";
 import { aiResponseText } from "./models";
+
+/** Most model turns a single chat request may take while it calls tools. */
+export const MAX_TOOL_STEPS = 4;
 
 export interface StreamConfig {
   model: string;
@@ -12,6 +15,8 @@ export interface StreamConfig {
   agentType: string;
   env: any;
   userId?: string;
+  /** Durable Object storage for save_memory/get_memory; absent on the stateless /api/chat path. */
+  storage?: any;
   onToken?: (t: string) => void;
   onToolCall?: (t: string, a: any) => void;
   onToolResult?: (t: string, r: string) => void;
@@ -31,7 +36,26 @@ export async function streamChat(config: StreamConfig): Promise<void> {
       model: workersai(config.model),
       system: config.systemPrompt,
       messages: config.messages,
-      tools: Object.fromEntries(tools.map((t) => [t.name, { description: t.description, inputSchema: jsonSchema(t.parameters) }])),
+      // Tools carry execute() so the SDK feeds each result back to the model for the next step,
+      // instead of the model never seeing what its tool call returned.
+      tools: Object.fromEntries(
+        tools.map((t) => [
+          t.name,
+          tool({
+            description: t.description,
+            inputSchema: jsonSchema(t.parameters),
+            execute: async (input: unknown) => {
+              const tr = await executeTool(t.name, input ?? {}, config.env, { userId: config.userId, storage: config.storage });
+              if (tr.artifact) config.onArtifact?.(tr.artifact);
+              return tr.result;
+            },
+          }),
+        ]),
+      ),
+      stopWhen: stepCountIs(MAX_TOOL_STEPS),
+      // On the last allowed step, offer no tools, so the model has to answer with what it has
+      // rather than make a call whose result it would never see (which ended in an empty reply).
+      prepareStep: ({ stepNumber }) => (stepNumber >= MAX_TOOL_STEPS - 1 ? { activeTools: [] } : undefined),
       maxOutputTokens: 4096,
       temperature: 0.7,
       onError: ({ error }) => {
@@ -49,22 +73,36 @@ export async function streamChat(config: StreamConfig): Promise<void> {
         }
         case "tool-call": {
           const toolName = String((part as any).toolName || "");
-          const input = (part as any).input ?? (part as any).args ?? {};
           if (!toolName) break;
-          config.onToolCall?.(toolName, input);
-          const tr = await executeTool(toolName, input, config.env, { userId: config.userId });
-          if (tr.artifact) config.onArtifact?.(tr.artifact);
-          config.onToolResult?.(toolName, tr.result.slice(0, 500));
+          config.onToolCall?.(toolName, (part as any).input ?? (part as any).args ?? {});
+          break;
+        }
+        case "tool-result": {
+          const toolName = String((part as any).toolName || "");
+          const output = (part as any).output ?? (part as any).result ?? "";
+          config.onToolResult?.(toolName, (typeof output === "string" ? output : JSON.stringify(output)).slice(0, 500));
+          break;
+        }
+        case "tool-error": {
+          // A throwing execute() comes back as tool-error; the SDK hands the error to the model,
+          // and the client still gets a tool_result so its tool call doesn't hang.
+          const toolName = String((part as any).toolName || "");
+          const e = (part as any).error;
+          config.onToolResult?.(toolName, `Error: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500));
           break;
         }
         case "error":
           throw (part as any).error;
         case "finish":
           completed = true;
-          await config.onComplete?.(fullText, {
-            input_tokens: (part as any).usage?.promptTokens || (part as any).usage?.inputTokens || 0,
-            output_tokens: (part as any).usage?.completionTokens || (part as any).usage?.outputTokens || 0,
-          });
+          {
+            // totalUsage sums every step; usage is the older single-step field.
+            const u = (part as any).totalUsage ?? (part as any).usage ?? {};
+            await config.onComplete?.(fullText, {
+              input_tokens: u.inputTokens || u.promptTokens || 0,
+              output_tokens: u.outputTokens || u.completionTokens || 0,
+            });
+          }
           break;
       }
     }
@@ -80,8 +118,8 @@ export async function streamChat(config: StreamConfig): Promise<void> {
     }
     try {
       const result = await config.env.AI.run(config.model, {
-        messages: config.messages,
-        tools: tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } })),
+        // No tools here: this single call can't run them, so a tool call would leave an empty reply.
+        messages: [{ role: "system", content: config.systemPrompt }, ...config.messages],
         max_tokens: 4096,
         temperature: 0.7,
       });

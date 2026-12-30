@@ -18,9 +18,9 @@ This is a **worker + static UI**, not a complete “AI operating system.” Seve
 | `browser_action` | Explicitly unimplemented |
 | `delegate_to_agent` | One-shot specialist model call |
 
-## Do not merge Dependabot `ai@7`
+## AI SDK
 
-The worker is written against the Vercel AI SDK **v4** (`streamText` + `textDelta` / `promptTokens`). Jumping to v7 is a breaking rewrite, not a patch.
+The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `stopWhen: stepCountIs(4)`). Streaming chat runs up to four model steps, so a tool's result goes back to the model before it answers; the last step is offered no tools, so it always ends in a text answer.
 
 ## Security notes
 
@@ -31,7 +31,13 @@ The worker is written against the Vercel AI SDK **v4** (`streamText` + `textDelt
 - R2 object keys are sanitized before fetch.
 - Browser/fetch tools reject localhost, link-local, and RFC1918 targets.
 
-Known remaining gaps: missions and MCP connections are still shared among all authenticated users (no `user_id` column), and streaming tool calls still lack `execute` functions in the AI SDK path.
+Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, anonymous `/api/chat` callers get no knowledge-base, AI Search or document-ingest tools, and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own agent Durable Object per agent type and `?id=`, so agent history and memory are never shared between users.
+
+Known remaining gaps:
+- `/api/search` and `/api/ai-search` still query one index shared by every signed-in user (vectors carry no owner).
+- `/api/artifacts` is not scoped per user (the `artifacts` table has no `user_id`), and `/api/stats` is global.
+- `/mcp` runs as one shared instance with no per-user context, so its `search_knowledge` returns nothing. `mcp_connections.user_id` exists, but nothing reads or writes MCP connection records yet.
+- `browser_action` is unimplemented.
 
 ## Deploy
 
